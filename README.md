@@ -13,3 +13,5 @@ Laravel: consumidor MQTT → MySQL → API pública de lectura → Vue 3
                                                       │
                                               Nginx HTTPS · 443
 ```
+
+[Montaje, carga del ESP32 y calibración de sensores](docs/SENSORES.md)

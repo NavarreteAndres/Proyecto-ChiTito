@@ -132,3 +132,6 @@ button,select { min-height:44px }
   .sidebar nav { flex-wrap:wrap }
   .range-picker select { max-width:100% }
 }
+
+.sensor-message { margin: 1rem 0; font-size: 1.15rem; font-weight: 600; overflow-wrap: anywhere; }
+.metric-card .level-track { margin: 1rem 0; }

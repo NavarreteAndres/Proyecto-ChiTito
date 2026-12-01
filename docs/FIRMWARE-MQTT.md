@@ -1,4 +1,7 @@
-# Firmware y contrato MQTT verificados
+# Contrato histórico de telemetría v1
+
+La versión actual está documentada en [Montaje y sensores](SENSORES.md). Este análisis describe el firmware anterior.
+
 
 Archivo analizado completo: `main/main.ino`. No se modificó ni compiló.
 `secrets.h` no se leyó y no fue necesario para el dashboard.

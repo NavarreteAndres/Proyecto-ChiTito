@@ -4,7 +4,7 @@ use Illuminate\Database\Eloquent\Model;
 class Device extends Model
 {
     protected $guarded=[];
-    protected function casts(): array { return ['last_seen_at'=>'datetime','status_received_at'=>'datetime']; }
+    protected function casts(): array { return ['identificada_at'=>'datetime','last_seen_at'=>'datetime','status_received_at'=>'datetime']; }
     public function measurements() { return $this->hasMany(Measurement::class); }
     public function connectionState(): string {
         if ($this->broker_status === 'offline') return 'offline';

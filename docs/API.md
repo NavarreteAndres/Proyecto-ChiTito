@@ -29,3 +29,5 @@ Los valores nulos no se sustituyen por cero. La caché de gráficas dura 15 segu
 y mantiene una sola entrada por dispositivo. El navegador consulta el
 dispositivo cada 3 segundos sin peticiones solapadas y el historial/gráficas cada
 cinco ciclos, aproximadamente 15 segundos.
+
+Con firmware v2, latest e history incluyen gramos, agua_pct, ppm y sensores (estados, claridad, tramo y evento de mascota). El dispositivo incluye mascota e identificada_at. Las gráficas agregan gramos, ppm, agua_pct y nivel_calibrado, que excluye las filas antiguas. Ver [sensores](SENSORES.md).

@@ -3,7 +3,7 @@
 ## Configuración del despliegue
 
 URL pública: la indicada en `APP_URL`. Directorio del proyecto:
-el elegido al instalar la aplicación. El dashboard exige iniciar sesión. No se necesita
+el elegido al instalar la aplicación. El dashboard permite consultar directamente la telemetría. No se necesita
 importar certificados ni abrir un túnel para usar la URL pública.
 
 La configuración se adapta a cada servidor mediante variables de entorno. Ajustar IP,
@@ -11,7 +11,7 @@ rutas, identidad TLS MQTT y configuración de Nginx/Certbot; no copiar secretos
 de producción al repositorio.
 
 Los valores `192.0.2.10`, `mqtt.example.invalid`, `app_user`,
-`telemetry_reader` y `operator@example.invalid` son ejemplos. Sustituirlos por
+`telemetry_reader` son ejemplos. Sustituirlos por
 valores privados en `.env`, que no se versiona. Para ejecutar los comandos desde
 la raíz del proyecto, puede definirse `export CHITITO_PROJECT_DIR="$PWD"`.
 
@@ -33,7 +33,7 @@ Copiar `.env.example` de la raíz a `.env`; configurar `APP_KEY`,
 predeterminados. `backend/.env.example` documenta el mismo contrato para Laravel.
 
 Compose suministra únicamente las variables necesarias a cada contenedor.
-Las cookies de sesión son Secure/HttpOnly/SameSite Strict y la API exige CSRF.
+La API pública solo admite consultas de telemetría.
 Vue usa rutas relativas `/api/` del mismo origen.
 
 Los siguientes archivos no se versionan:
@@ -155,15 +155,6 @@ docker compose exec -T web nginx -s reload
 Las modificaciones de código PHP requieren reconstruir la imagen y recrear el
 servicio correspondiente porque el código se incorpora con `COPY`.
 No ejecutar migraciones como rutina al cambiar únicamente un archivo PHP.
-
-Crear/restablecer el administrador de forma interactiva:
-
-```bash
-docker compose exec app php artisan chitito:admin operator@example.invalid
-```
-
-El comando exige contraseña no vacía y revoca las sesiones del usuario que se
-actualiza. No se usa para verificar disponibilidad ni ejecutar pruebas.
 
 ## Persistencia y respaldos
 

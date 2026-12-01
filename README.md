@@ -9,7 +9,7 @@ ESP32 (HX711 + VL53L1X)
 Mosquitto existente
         │ suscripción persistente
         ▼
-Laravel: consumidor MQTT → MySQL → API autenticada → Vue 3
+Laravel: consumidor MQTT → MySQL → API pública de lectura → Vue 3
                                                       │
                                               Nginx HTTPS · 443
 ```

@@ -17,8 +17,8 @@ class TelemetryController
     }
     public function chart(TelemetryRange $r) {
         [$from,$to]=$r->bounds();$d=$this->current();$bucket=max(1,(int)ceil($from->diffInSeconds($to)/240));
-        // One cache entry per user/device; moving windows never accumulate cache rows.
-        $key='chart:'.$d->id.':'.$r->user()->id;
+        // One cache entry per device; moving windows never accumulate cache rows.
+        $key='chart:'.$d->id;
         $signature=intdiv($from->timestamp,15).':'.intdiv($to->timestamp,15).':'.$bucket;
         $cached=Cache::get($key);
         if(($cached['signature']??null)===$signature) $data=$cached['data'];

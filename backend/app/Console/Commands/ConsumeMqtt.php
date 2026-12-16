@@ -22,7 +22,7 @@ class ConsumeMqtt extends Command
                 $client->connect($settings,true);
                 $base='chitito/'.config('chitito.device');
                 $lastWarning=0;
-                foreach(['status','telemetry'] as $suffix) $client->subscribe($base.'/'.$suffix,function($topic,$payload,$retained) use($ingestor,&$lastWarning){
+                foreach(['status','telemetry','result'] as $suffix) $client->subscribe($base.'/'.$suffix,function($topic,$payload,$retained) use($ingestor,&$lastWarning){
                     try {$ingestor->ingest($topic,$payload,$retained);}catch(\InvalidArgumentException $e){if(time()-$lastWarning>=30){Log::warning('MQTT message rejected',['reason'=>$e->getMessage()]);$lastWarning=time();}}
                 },0);
                 $lastHeartbeat=0;

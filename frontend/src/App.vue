@@ -1,34 +1,32 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from './api'
+import Controls from './Controls.vue'
 import SensorChart from './SensorChart.vue'
 const apiError = ref('')
 const device = ref(null), points = ref([]), history = ref({ data: [], current_page: 1, last_page: 1, total: 0 })
 const range = ref('1'), customFrom = ref(''), customTo = ref(''), tab = ref('overview'), rangeError = ref(''), queryBusy = ref(false), chartMeta = ref(null)
 let timer, tick = 0, generation = 0, disposed = false
 const metrics = [
-  {field:'gramos',label:'Alimento en el plato',unit:'g',color:'#526b42'},
+  {field:'gramos',label:'Alimento en el plato',unit:'kg',color:'#526b42'},
   {field:'nivel_pct',chart:'nivel_calibrado',label:'Alimento disponible',unit:'%',color:'#8d7b3d'},
-  {field:'agua_pct',label:'Nivel de agua',unit:'%',color:'#3e7168'},
-  {field:'ppm',label:'Sólidos disueltos en el agua',unit:'ppm',color:'#3e7168'},
-  {field:'claridad',label:'Claridad del agua'}
+  {field:'agua',label:'Nivel de agua'},
+  {field:'ppm',label:'Estado del agua según TDS'}
 ]
-const waterLabels = ['Depósito vacío estimado','Nivel bajo','Nivel medio','Nivel alto']
-const clarityLabels = {clear:'Transparente',slight:'Ligeramente turbia',cloudy:'Turbia'}
-const petNames = {chiquin:'Chiquín',tito:'Tito'}
 function reading(row, field) {
   if (!row) return 'Sin información'
+  if (field === 'agua') return {enough:'Nivel suficiente',low:'Nivel bajo'}[row.sensores?.agua] || 'Sin información'
+  if (field === 'ppm') return {normal:'Agua en buen estado según TDS',maintenance:'Agua requiere mantenimiento',
+    pending:'Calibración pendiente',unavailable:'Lectura no disponible'}[row.sensores?.tds_estado] || 'Sin información'
   if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Calibración pendiente' : 'Sin información'
   const status = row.sensores.estados?.[field]
   if (status !== 'ok') return {pending:'Calibración pendiente',unavailable:'Sensor no disponible'}[status] || 'Sin información'
-  return field === 'claridad' ? clarityLabels[row.sensores.claridad] : format(row[field])
+  return field === 'gramos' ? (row.gramos/1000).toFixed(3) : format(row[field])
 }
 function detail(row, field) {
   if (row?.sensores?.estados?.[field] !== 'ok') return ''
-  if (field === 'agua_pct') return waterLabels[row.sensores.agua_tramo] + ' · estimación por altura'
   if (field === 'nivel_pct') return row.nivel_pct === 0 ? 'Depósito vacío' : row.nivel_pct <= row.sensores.bajo_pct ? 'Nivel bajo' : 'Alimento suficiente'
-  if (field === 'gramos' && row.gramos === 0) return 'Plato vacío'
-  if (field === 'ppm') return 'Estimación de sales disueltas'
+  if (field === 'gramos') return row.gramos === 0 ? 'Plato vacío' : row.sensores.estable === false ? 'Lectura inestable' : ''
   return ''
 }
 const charts = computed(() => metrics.filter(m => m.unit && points.value.some(p => p[m.chart || m.field] != null)))
@@ -53,7 +51,7 @@ async function loadRange(page = 1) {
     const q = bounds()
     const [chart, rows] = await Promise.all([api('telemetry/chart?' + q), api('telemetry/history?' + q + '&page=' + page)])
     if (current !== generation || disposed) return
-    points.value = chart.data; chartMeta.value = chart.meta; history.value = rows
+    points.value = chart.data.map(point => ({...point, gramos: point.gramos == null ? null : point.gramos/1000})); chartMeta.value = chart.meta; history.value = rows
   } catch (e) { if (current === generation) rangeError.value = e.message }
   finally { if (current === generation) queryBusy.value = false }
 }
@@ -84,12 +82,12 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article>
-      <article class="metric-card"><div class="metric-label">Última mascota identificada</div><div class="sensor-message">{{ petNames[device?.mascota] || 'Sin información' }}</div><p v-if="latest?.sensores?.lector === 'unavailable'">Sensor no disponible</p><p v-else-if="latest?.sensores?.lector === 'pending'">Identificación pendiente de configurar</p><p v-if="device?.identificada_at">{{ date(device.identificada_at) }}</p></article></section></template>
+      </section><Controls :online="state === 'online'" :status="latest?.sensores" /></template>
       <section class="data-section"><div class="section-heading"><div><h2>{{ tab === 'overview' ? 'La evolución de tus lecturas' : 'Mediciones almacenadas' }}</h2><p>{{ tab === 'overview' ? 'Promedios por intervalo · hora de Tijuana' : 'Lecturas originales · hora de Tijuana' }}</p></div><div class="range-picker"><label class="sr-only" for="range">Rango de fechas</label><select id="range" v-model="range" @change="range !== 'custom' && loadRange()"><option value="1">Última hora</option><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 días</option><option value="custom">Rango personalizado</option></select><button class="secondary" @click="loadRange()" :disabled="queryBusy">{{ queryBusy ? 'Consultando…' : 'Actualizar' }}</button></div></div>
       <form v-if="range === 'custom'" class="custom-range" @submit.prevent="loadRange()"><label>Desde<input v-model="customFrom" type="datetime-local" required></label><label>Hasta<input v-model="customTo" type="datetime-local" required></label><button class="primary" :disabled="queryBusy">Aplicar rango</button><small>Se utiliza la zona horaria de este navegador.</small></form>
       <p v-if="rangeError" class="form-error" role="alert">{{ rangeError }}</p>
       <template v-if="tab === 'overview'"><div v-if="charts.length" class="charts-grid"><article v-for="metric in charts" :key="metric.field" class="chart-card"><h3>{{ metric.label }} <small>{{ metric.unit }}</small></h3><SensorChart :points="points" :field="metric.chart || metric.field" :label="metric.label" :unit="metric.unit" :color="metric.color" /></article></div><div v-else class="empty-state"><span>⌁</span><h3>Sin mediciones calibradas en este intervalo</h3><p>Prueba otro rango o espera la próxima comunicación del dispensador.</p></div><p v-if="chartMeta" class="aggregation-note">Cada punto resume {{ chartMeta.bucket_seconds }} segundos. Los valores originales se conservan en el historial.</p></template>
-      <template v-else><div class="table-wrap"><table><thead><tr><th>Fecha y hora · Tijuana</th><th v-for="m in metrics" :key="m.field">{{ m.label }} {{ m.unit }}</th><th>Mascota identificada</th></tr></thead><tbody><tr v-for="row in history.data" :key="row.id"><td>{{ date(row.received_at) }}</td><td v-for="m in metrics" :key="m.field">{{ reading(row,m.field) }}</td><td>{{ petNames[row.sensores?.mascota] || "—" }}</td></tr><tr v-if="!history.data.length"><td colspan="7" class="empty-row">No hay mediciones en este rango.</td></tr></tbody></table></div><div class="pagination"><span>{{ format(history.total) }} lecturas · Página {{ history.current_page }} de {{ history.last_page }}</span><div><button class="secondary" :disabled="queryBusy || history.current_page <= 1" @click="loadRange(history.current_page - 1)">Anterior</button><button class="secondary" :disabled="queryBusy || history.current_page >= history.last_page" @click="loadRange(history.current_page + 1)">Siguiente</button></div></div></template>
+      <template v-else><div class="table-wrap"><table><thead><tr><th>Fecha y hora · Tijuana</th><th v-for="m in metrics" :key="m.field">{{ m.label }} {{ m.unit }}</th></tr></thead><tbody><tr v-for="row in history.data" :key="row.id"><td>{{ date(row.received_at) }}</td><td v-for="m in metrics" :key="m.field">{{ reading(row,m.field) }}</td></tr><tr v-if="!history.data.length"><td colspan="5" class="empty-row">No hay mediciones en este rango.</td></tr></tbody></table></div><div class="pagination"><span>{{ format(history.total) }} lecturas · Página {{ history.current_page }} de {{ history.last_page }}</span><div><button class="secondary" :disabled="queryBusy || history.current_page <= 1" @click="loadRange(history.current_page - 1)">Anterior</button><button class="secondary" :disabled="queryBusy || history.current_page >= history.last_page" @click="loadRange(history.current_page + 1)">Siguiente</button></div></div></template>
       </section>
       </main>
     </div>

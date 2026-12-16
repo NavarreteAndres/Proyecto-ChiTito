@@ -7,3 +7,8 @@ Route::middleware('throttle:api')->prefix('api')->group(function () {
     Route::get('/telemetry/history',[TelemetryController::class,'history']);
     Route::get('/telemetry/chart',[TelemetryController::class,'chart']);
 });
+
+Route::prefix('api/operations')->middleware('throttle:30,1')->group(function () {
+    Route::get('/', [\App\Http\Controllers\OperationController::class, 'index']);
+    Route::post('/', [\App\Http\Controllers\OperationController::class, 'store']);
+});

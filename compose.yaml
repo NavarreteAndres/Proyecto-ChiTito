@@ -32,9 +32,17 @@ services:
       DB_DATABASE: ${DB_DATABASE:-chitito}
       DB_USERNAME: ${DB_USERNAME:?required}
       DB_PASSWORD: ${DB_PASSWORD:?required}
+      CHITITO_OPERATOR_HASH: ${CHITITO_OPERATOR_HASH:-}
+      MQTT_HOST: ${MQTT_HOST:?required}
+      MQTT_PORT: ${MQTT_PORT:-8883}
+      MQTT_PUBLISHER: ${MQTT_PUBLISHER:-}
+      MQTT_PUBLISHER_PASSWORD: ${MQTT_PUBLISHER_PASSWORD:-}
+      MQTT_CA: /run/mqtt/ca.crt
     depends_on: {db: {condition: service_healthy}}
-    networks: [internal]
-    volumes: ["app-storage:/var/www/storage"]
+    networks: [internal, outbound]
+    volumes:
+      - app-storage:/var/www/storage
+      - ${MQTT_CA_FILE:?required}:/run/mqtt/ca.crt:ro
     security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "php", "artisan", "chitito:health"]

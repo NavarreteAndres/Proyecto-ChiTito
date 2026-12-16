@@ -135,3 +135,18 @@ button,select { min-height:44px }
 
 .sensor-message { margin: 1rem 0; font-size: 1.15rem; font-weight: 600; overflow-wrap: anywhere; }
 .metric-card .level-track { margin: 1rem 0; }
+
+.operator-panel { margin: 2rem 0; }
+.controls-card { display: grid; gap: 0.75rem; align-content: start; padding-bottom: 1rem; }
+.controls-card label { display: grid; gap: .4rem; }
+.controls-card input,.controls-card select { max-width: 100%; }
+.controls-card { grid-template-columns: minmax(0, 1fr); }
+.controls-card label { grid-template-columns: minmax(0, 1fr); }
+.controls-card input,.controls-card select { min-width: 0; width: 100%; }
+.controls-card input[type=checkbox] { width: auto; justify-self: start; }
+@media (max-width: 1050px) {
+  .operator-panel .metric-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 760px) {
+  .operator-panel .metric-grid { grid-template-columns: minmax(0,1fr); }
+}

@@ -31,3 +31,7 @@ dispositivo cada 3 segundos sin peticiones solapadas y el historial/gráficas ca
 cinco ciclos, aproximadamente 15 segundos.
 
 Con firmware v2, latest e history incluyen gramos, agua_pct, ppm y sensores (estados, claridad, tramo y evento de mascota). El dispositivo incluye mascota e identificada_at. Las gráficas agregan gramos, ppm, agua_pct y nivel_calibrado, que excluye las filas antiguas. Ver [sensores](SENSORES.md).
+
+## Control v3
+
+GET y POST /api/operations requieren credencial de operador. POST recibe type y params y devuelve id; el estado final proviene de result. La telemetría v3 publica agua como unknown, low o enough, sin porcentajes, y expone los estados modo, habilitado, estable, progreso y tds_estado. Las columnas antiguas se conservan. Consulta [instalación](SENSORES.md).

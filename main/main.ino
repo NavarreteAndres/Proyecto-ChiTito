@@ -1,208 +1,437 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
-#include <Wire.h>
+#include <ArduinoJson.h>
 #include <HX711.h>
 #include <VL53L1X.h>
-#include <SPI.h>
-#include <MFRC522.h>
+#include <Wire.h>
 #include <time.h>
+#include <atomic>
 #include "Sensores.h"
+#include "Ordenes.h"
 #include "secrets.h"
 
 HX711 scale;
 VL53L1X tof;
-MFRC522 lector(5, 27);
 WiFiClientSecure tls;
 PubSubClient mqtt(tls);
-const char *estado = "chitito/device01/status";
-bool tofListo = false;
-byte versionLector;
-String alta, evento;
-unsigned long instanteEvento;
-const char *estadoValor(bool calibrado, float v) {
-  return !isfinite(v) ? "unavailable" : calibrado ? "ok" : "pending";
-}
-String numero(float v, int dec = 1) { return isfinite(v) ? String(v, dec) : String("null"); }
+constexpr char statusTopic[] = "chitito/device01/status";
+constexpr char commandTopic[] = "chitito/device01/command";
+constexpr char resultTopic[] = "chitito/device01/result";
+std::atomic<uint32_t> session{0};
+struct Packet {
+  char text[1024];
+};
+QueueHandle_t commands, reports, telemetry;
 
-void tarjeta() {
-  versionLector = lector.PCD_ReadRegister(MFRC522::VersionReg);
-  if (versionLector == 0 || versionLector == 0xff)
+enum Mode { IDLE, SERVING_FOOD, SERVING_WATER, PUMP_RUNNING, CLOSING, ERROR };
+Mode mode = IDLE;
+bool armed = false, fine = false, waterCycle = false;
+uint32_t started = 0, deadline = 0, closedAt = 0, lastPump = 0, lastProgress = 0;
+Orders orders;
+uint64_t commandId = 0;
+float initial = 0, target = 0, progress = 0, waterEstimate = 0;
+const char *failure = nullptr;
+uint32_t sampleWaterMs = 0;
+bool waterTest = false;
+
+void outputPacket(JsonDocument &doc, QueueHandle_t queue, bool overwrite = false) {
+  Packet packet{};
+  if (measureJson(doc) >= sizeof packet.text)
     return;
-  if (!lector.PICC_IsNewCardPresent() || !lector.PICC_ReadCardSerial())
+  serializeJson(doc, packet.text, sizeof packet.text);
+  if (overwrite)
+    xQueueOverwrite(queue, &packet);
+  else
+    xQueueSend(queue, &packet, 0);
+}
+void reply(uint64_t id, const char *state, const char *error = nullptr, float amount = NAN) {
+  if (!id)
     return;
-  String uid;
-  for (byte i = 0; i < lector.uid.size; i++) {
-    char par[3];
-    snprintf(par, sizeof par, "%02X", lector.uid.uidByte[i]);
-    uid += par;
-  }
-  if (alta.length()) {
-    String otra = alta == "tito" ? "chiquin" : "tito";
-    if (memoria.getString(otra.c_str()) == uid)
-      Serial.println("Tarjeta ya asociada a la otra mascota.");
-    else
-      Serial.println(memoria.putString(alta.c_str(), uid) ? "Tarjeta guardada."
-                                                          : "Error al guardar.");
-    alta = "";
-  } else {
-    for (const char *nombre : {"chiquin", "tito"})
-      if (memoria.getString(nombre) == uid && mqtt.connected()) {
-        evento = nombre;
-        instanteEvento = millis();
+  JsonDocument doc;
+  doc["id"] = id;
+  doc["state"] = state;
+  if (error)
+    doc["error"] = error;
+  if (isfinite(amount))
+    doc["amount"] = amount;
+  outputPacket(doc, reports);
+}
+void receive(char *topic, byte *data, unsigned int length) {
+  if (strcmp(topic, commandTopic) || length >= sizeof(Packet::text))
+    return;
+  Packet packet{};
+  memcpy(packet.text, data, length);
+  xQueueSend(commands, &packet, 0);
+}
+void network(void *) {
+  uint32_t attempt = 0, beat = 0;
+  Packet pending{}, snapshot{};
+  bool hasPending = false;
+  for (;;) {
+    if (!mqtt.connected()) {
+      session = 0;
+      if (WiFi.isConnected() && time(nullptr) > 1700000000 && millis() - attempt >= 5000) {
+        attempt = millis();
+        if (mqtt.connect("device01", MQTT_USER, MQTT_PASSWORD, statusTopic, 1, true, "offline")) {
+          uint32_t token = esp_random();
+          if (mqtt.subscribe(commandTopic, 1))
+            session = token ? token : 1;
+          mqtt.publish(statusTopic, "online", true);
+        }
       }
+    }
+    if (mqtt.connected()) {
+      mqtt.loop();
+      if (!hasPending)
+        hasPending = xQueueReceive(reports, &pending, 0) == pdTRUE;
+      if (hasPending && mqtt.publish(resultTopic, pending.text, false))
+        hasPending = false;
+      if (millis() - beat >= 2000 && xQueueReceive(telemetry, &snapshot, 0) == pdTRUE) {
+        beat = millis();
+        mqtt.publish("chitito/device01/telemetry", snapshot.text, false);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
-  lector.PICC_HaltA();
-  lector.PCD_StopCrypto1();
 }
+bool angle(int pin, int degrees) {
+  if (!ledcReadFreq(pin) && !ledcAttach(pin, 50, 16))
+    return false;
+  return ledcWrite(pin, map(degrees, 0, 180, 3277, 6554));
+}
+void closeGate(const char *why) {
+  failure = why;
+  const auto &s = waterCycle ? cfg.water : cfg.food;
+  if (!angle(waterCycle ? WATER : FOOD, s.closed))
+    failure = "servo_output";
+  closedAt = millis();
+  mode = CLOSING;
+}
+bool reached(uint32_t at) { return int32_t(millis() - at) >= 0; }
+void tickActuators() {
+  uint32_t now = millis();
+  if (mode == PUMP_RUNNING && (!armed || !wet() || reached(deadline))) {
+    digitalWrite(PUMP, LOW);
+    mode = IDLE;
+    lastPump = now;
+  }
+  if (mode == SERVING_WATER) {
+    if (!armed || !wet())
+      closeGate("water_interlock");
+    else if (reached(deadline))
+      closeGate(nullptr);
+  }
+  if (mode == SERVING_FOOD) {
+    float g = grams();
+    if (waterTest) {
+      if (!armed || reached(deadline))
+        closeGate(armed ? nullptr : "stopped");
+    } else if (!armed || !isfinite(g) || g < initial - cfg.food.tolerance || reached(deadline)) {
+      closeGate("food_interlock");
+    } else {
+      float added = g - initial;
+      if (added >= target - cfg.food.tolerance)
+        closeGate(nullptr);
+      else if (added > progress + max(1.0f, cfg.zero)) {
+        progress = added;
+        lastProgress = now;
+      } else if (now - lastProgress >= cfg.food.noFlow)
+        closeGate("no_food_flow");
+      if (mode == SERVING_FOOD && !fine && cfg.food.fineAt > 0 &&
+          target - added <= cfg.food.fineAt) {
+        fine = true;
+        if (!angle(FOOD, cfg.food.fine))
+          closeGate("servo_output");
+      }
+    }
+  }
+  if (mode == CLOSING) {
+    auto &s = waterCycle ? cfg.water : cfg.food;
+    if (now - closedAt >= s.travel) {
+      float end = grams();
+      float actual = waterCycle ? (!failure ? waterEstimate : NAN) : max(0.f, end - initial);
+      if (!waterCycle && !waterTest && (!isfinite(end) || !stableWeight())) {
+        if (now - closedAt < s.travel + 1200)
+          return;
+        failure = "unstable_final_weight";
+        actual = NAN;
+      }
+      if (!waterCycle && !waterTest && !failure && abs(actual - target) > s.tolerance)
+        failure = "outside_tolerance";
+      if (waterCycle && waterTest && !failure)
+        sampleWaterMs = deadline - started;
+      int pin = waterCycle ? WATER : FOOD;
+      ledcDetach(pin);
+      pinMode(pin, OUTPUT);
+      digitalWrite(pin, LOW);
+      reply(commandId, failure ? "failed" : "done", failure, actual);
+      commandId = 0;
+      mode = failure ? ERROR : IDLE;
+      if (failure)
+        armed = false;
+    }
+  }
+  if (mode == IDLE && armed && cfg.pumpEnabled && validPump(cfg) && wet() &&
+      now - lastPump >= cfg.pumpWait) {
+    deadline = now + min(cfg.pumpOn, cfg.pumpMax);
+    mode = PUMP_RUNNING;
+    digitalWrite(PUMP, HIGH);
+  }
+}
+void dispatch(JsonObjectConst order, bool local) {
+  uint64_t id = 0;
+  if (!local) {
+    if (!order["id"].is<uint64_t>() || !order["session"].is<uint32_t>() ||
+        !order["expires"].is<int64_t>())
+      return;
+    id = order["id"].as<uint64_t>();
+    auto status = orders.check(session.load(), order["session"].as<uint32_t>(), id, time(nullptr),
+                               order["expires"].as<int64_t>());
+    if (status == OrderStatus::ignore)
+      return;
+    if (status == OrderStatus::expired) {
+      reply(id, "rejected", "expired");
+      return;
+    }
+  }
+  String type = order["type"] | "";
+  if (local && type == "stop") {
+    armed = false;
+    tickActuators();
+    return;
+  }
+  if (local && (type == "arm" || type == "reset") && (mode == IDLE || mode == ERROR)) {
+    armed = type == "arm";
+    mode = IDLE;
+    lastPump = millis();
+    return;
+  }
+  if (mode != IDLE) {
+    reply(id, "rejected", "busy");
+    return;
+  }
+  JsonObjectConst p = order["params"].as<JsonObjectConst>();
+  auto num = [p](const char *key) { return p[key].is<float>() ? p[key].as<float>() : NAN; };
+  float value = num("value");
+  if (local && type == "test_pump" && armed && wet() && validPump(cfg) &&
+      between(value, 1, cfg.pumpMax)) {
+    deadline = millis() + uint32_t(value);
+    mode = PUMP_RUNNING;
+    digitalWrite(PUMP, HIGH);
+    return;
+  }
+  Settings next = cfg;
+  if (type == "serve_food" || type == "serve_water" || type == "test_food" ||
+      type == "test_water") {
+    bool test = type.startsWith("test_");
+    bool water = type == "serve_water" || type == "test_water";
+    const auto &s = water ? cfg.water : cfg.food;
+    if (!armed || (test && !local) || !(water ? validServo(s, 5000) : validFood(s))) {
+      reply(id, "rejected", "actuator_not_ready");
+      return;
+    }
+    float g = grams();
+    if (water ? !wet() : (!test && (!isfinite(g) || !stableWeight()))) {
+      reply(id, "rejected", "sensor_interlock");
+      return;
+    }
+    uint32_t duration = s.limit - s.travel;
+    if (test) {
+      if (!between(value, s.travel, duration)) {
+        Serial.println("Tiempo de prueba inválido.");
+        return;
+      }
+      duration = value;
+    } else if (!between(value, 1, s.maximum) ||
+               (!water && (g + value + s.tolerance > 5000 || value <= s.tolerance))) {
+      reply(id, "rejected", "amount_out_of_range");
+      return;
+    } else if (water) {
+      float ms = value * 1000 / cfg.mlPerSecond;
+      if (!between(ms, s.travel, duration)) {
+        reply(id, "rejected", "water_calibration_or_limit");
+        return;
+      }
+      duration = ms;
+    }
+    if (!angle(water ? WATER : FOOD, s.opened)) {
+      reply(id, "failed", "servo_output");
+      return;
+    }
+    commandId = id;
+    waterCycle = water;
+    waterTest = test;
+    if (water && test)
+      sampleWaterMs = 0;
+    waterEstimate = water ? duration * cfg.mlPerSecond / 1000 : NAN;
+    initial = g;
+    target = value;
+    progress = 0;
+    fine = false;
+    lastProgress = started = millis();
+    deadline = started + duration;
+    mode = water ? SERVING_WATER : SERVING_FOOD;
+    reply(id, "running");
+    return;
+  }
 
-void comando(String linea) {
-  linea.trim();
-  float a, b, c;
-  int i, j, k, x, y, z;
-  char extra;
-  float p = peso.valor(), d = distancia.valor(), t = tds.valor(), o = optica.valor();
-  if (linea == "leer") {
-    Serial.printf("cuentas %.0f mm %.0f TDS_mV %.0f optica_mV %.0f entradas %d %d %d\n", p, d, t, o,
-                  digitalRead(16), digitalRead(17), digitalRead(36));
-    Serial.printf(
-        "Tara %ld; factor %.9g cuentas/g; tolva vacía/llena %.1f/%.1f mm; ganancia TDS %.6g\n",
-        cal.tara, cal.factor, cal.vacio, cal.lleno, cal.tdsK);
-    if (cal.factor != 0 && isfinite(p))
-      Serial.printf("Plato antes de banda de cero: %.2f g\n", (p - cal.tara) / cal.factor);
-    return;
-  }
-  if (linea == "cancelar") {
-    alta = "";
-    return;
-  }
-  if (linea == "tag tito" || linea == "tag chiquin") {
-    alta = linea.substring(4);
-    Serial.println("Acerca la tarjeta.");
-    return;
-  }
-  Ajustes anterior = cal;
-  if (linea == "tara" && isfinite(p)) {
-    cal.tara = lround(p);
-    cal.tarado = true;
-    cal.factor = 0;
-  } else if (sscanf(linea.c_str(), "masa %f %c", &a, &extra) == 1 && isfinite(a) && a > 0 &&
-             cal.tarado && isfinite(p) && p != cal.tara)
-    cal.factor = (p - cal.tara) / a;
-  else if (linea == "vacio" && isfinite(d)) {
-    cal.vacio = d;
-    cal.lleno = 0;
-  } else if (linea == "lleno" && isfinite(d) && d > 0 && d < cal.vacio)
-    cal.lleno = d;
-  else if (sscanf(linea.c_str(), "umbrales %f %f %c", &a, &b, &extra) == 2 && isfinite(a) &&
-           a >= 0 && b > 0 && b < 100) {
-    cal.minimoPlato = a;
-    cal.bajoComida = b;
-  } else if (sscanf(linea.c_str(), "agua %d %d %d %d %d %d %c", &i, &j, &k, &x, &y, &z, &extra) ==
-                 6 &&
-             i >= 0 && i <= 1 && j >= 0 && j <= 1 && k >= 0 && k <= 1 && x > 0 && x < y && y < z &&
-             z <= 100) {
-    cal.activo[0] = i;
-    cal.activo[1] = j;
-    cal.activo[2] = k;
-    cal.tramo[0] = x;
-    cal.tramo[1] = y;
-    cal.tramo[2] = z;
-    repeticiones = 0;
-  } else if (sscanf(linea.c_str(), "tds %f %c", &a, &extra) == 1 && a > 0 && a <= 1000 &&
-             isfinite(t))
-    cal.tdsK = a / ppmBase(t);
-  else if (sscanf(linea.c_str(), "claridad %f %f %f %c", &a, &b, &c, &extra) == 3 && a < 3100 &&
-           a > b && b > c && c > 0) {
-    cal.clara = a;
-    cal.intermedia = b;
-    cal.turbia = c;
+  float raw = weight.value(), mm = distance.value(), mv = tds.value();
+  if (type == "tare" && stableWeight()) {
+    next.tare = lround(raw);
+    next.tared = true;
+  } else if (type == "weight" && next.tared && stableWeight() && between(value, 1, 5000) &&
+             abs(raw - next.tare) > 8)
+    next.scale = (raw - next.tare) / value;
+  else if (type == "empty" && distance.stable(10)) {
+    next.empty = mm;
+    next.full = 0;
+  } else if (type == "full" && distance.stable(10) && next.empty - mm > 10)
+    next.full = mm;
+  else if (type == "thresholds" && between(value, 0, 100) && between(num("low"), 1, 99)) {
+    next.zero = value;
+    next.low = num("low");
+  } else if (type == "stability" && p["value"].is<uint32_t>() && between(value, 1, 100000)) {
+    next.stableCounts = value;
+  } else if (type == "level_verified" && local && digitalRead(LEVEL) == LOW)
+    next.levelVerified = true;
+  else if (type == "tds" && between(value, 1, 1000) && tds.stable(20) && mv > 0)
+    next.tdsScale = value / ppmBase(mv);
+  else if (type == "tds_limits" && between(value, 0, 999) &&
+           between(num("high"), value + 1, 1000)) {
+    next.tdsLow = value;
+    next.tdsHigh = num("high");
+  } else if (type == "water_volume" && sampleWaterMs && between(value, 1, 5000)) {
+    next.mlPerSecond = value * 1000 / sampleWaterMs;
+  } else if (type == "food_servo" || type == "water_servo") {
+    if (!p["closed"].is<int>() || !p["opened"].is<int>() || !p["travel"].is<uint32_t>() ||
+        !p["limit"].is<uint32_t>() || !between(num("maximum"), 1, 5000)) {
+      reply(id, "rejected", "invalid_servo");
+      return;
+    }
+    ServoConfig s{p["closed"].as<int>(),
+                  p["opened"].as<int>(),
+                  p["fine"] | -1,
+                  p["travel"].as<uint32_t>(),
+                  p["limit"].as<uint32_t>(),
+                  p["no_flow"] | 0u,
+                  num("maximum"),
+                  num("tolerance"),
+                  num("fine_at")};
+    if (type == "food_servo" ? !validFood(s) : !validServo(s, 5000)) {
+      reply(id, "rejected", "invalid_servo");
+      return;
+    }
+    if (type == "food_servo")
+      next.food = s;
+    else {
+      next.water = s;
+      next.mlPerSecond = 0;
+      sampleWaterMs = 0;
+    }
+    armed = false;
+  } else if (type == "pump" && p["enabled"].is<bool>() && p["on"].is<uint32_t>() &&
+             p["wait"].is<uint32_t>() && p["max"].is<uint32_t>()) {
+    next.pumpEnabled = p["enabled"];
+    next.pumpOn = p["on"];
+    next.pumpWait = p["wait"];
+    next.pumpMax = p["max"];
+    if (!validPump(next)) {
+      reply(id, "rejected", "invalid_pump");
+      return;
+    }
+    armed = false;
   } else {
-    Serial.println("Orden o referencia no válida. Consulta docs/SENSORES.md.");
+    reply(id, "rejected", "invalid_or_unstable");
+    if (local)
+      Serial.println("Orden rechazada.");
     return;
   }
-  if (!isfinite(cal.factor) || !isfinite(cal.tdsK) ||
-      memoria.putBytes("ajustes", &cal, sizeof cal) != sizeof cal) {
-    cal = anterior;
-    Serial.println("Ajustes no guardados.");
-  } else
-    Serial.println("Ajuste guardado.");
+  bool ok = save(next);
+  reply(id, ok ? "done" : "failed", ok ? nullptr : "settings_not_saved");
+  if (local)
+    Serial.println(ok ? "Guardado" : "No guardado");
 }
-
-void publicar() {
-  float p = peso.valor(), d = distancia.valor(), t = tds.valor(), o = optica.valor();
-  bool pesoCal = cal.tarado && cal.factor != 0 && cal.bajoComida > 0;
-  bool tolvaCal = cal.lleno > 0 && cal.vacio > cal.lleno && cal.bajoComida > 0;
-  float g = NAN, nivel = NAN, ppm = NAN;
-  if (pesoCal && isfinite(p)) {
-    g = (p - cal.tara) / cal.factor;
-    if (g < -cal.minimoPlato || g > 5000)
-      g = NAN;
-    else if (g <= cal.minimoPlato)
-      g = 0;
-  }
-  if (tolvaCal && isfinite(d))
-    nivel = round(constrain(100 * (cal.vacio - d) / (cal.vacio - cal.lleno), 0.f, 100.f));
-  if (cal.tdsK > 0 && isfinite(t)) {
-    ppm = cal.tdsK * ppmBase(t);
-    if (ppm > 1000)
-      ppm = NAN;
-  }
-  int n = tramoAgua();
-  String claridad = "null";
-  if (cal.clara > 0 && isfinite(o))
-    claridad = o > (cal.clara + cal.intermedia) / 2    ? "\"clear\""
-               : o > (cal.intermedia + cal.turbia) / 2 ? "\"slight\""
-                                                       : "\"cloudy\"";
-  String s = "{\"device\":\"device01\",\"version\":2";
-  s += ",\"peso_raw\":" + numero(cal.tarado ? p - cal.tara : NAN, 0) +
-       ",\"distancia_mm\":" + numero(d, 0) + ",\"nivel_pct\":" + numero(nivel, 0);
-  s += ",\"gramos\":" + numero(g) +
-       ",\"agua_pct\":" + (n < 0 ? String("null") : String(n ? cal.tramo[n - 1] : 0));
-  s += ",\"agua_tramo\":" + (n < 0 ? String("null") : String(n)) + ",\"ppm\":" + numero(ppm) +
-       ",\"claridad\":" + claridad;
-  s += ",\"bajo_pct\":" + numero(tolvaCal ? cal.bajoComida : NAN);
-  s += ",\"estados\":{\"gramos\":\"" + String(estadoValor(pesoCal, pesoCal ? g : p)) +
-       "\",\"nivel_pct\":\"" + estadoValor(tolvaCal, d);
-  s += "\",\"agua_pct\":\"" +
-       String(!aguaConfigurada() ? "pending"
-              : n < 0            ? "unavailable"
-                                 : "ok") +
-       "\",\"ppm\":\"" + estadoValor(cal.tdsK > 0, cal.tdsK > 0 ? ppm : t);
-  s += "\",\"claridad\":\"" + String(estadoValor(cal.clara > 0, o)) + "\"}";
-  s += ",\"lector\":\"" +
-       String(!versionLector || versionLector == 0xff             ? "unavailable"
-              : memoria.isKey("chiquin") && memoria.isKey("tito") ? "ok"
-                                                                  : "pending") +
-       "\"";
-  if (evento.length() && millis() - instanteEvento < 5000)
-    s += ",\"mascota\":\"" + evento + "\"";
-  s += "}";
-  if (mqtt.publish("chitito/device01/telemetry", s.c_str(), false))
-    evento = "";
+void snapshot() {
+  float g = grams(), d = distance.value(), v = tds.value();
+  bool weightCal = cfg.tared && cfg.scale != 0, foodCal = cfg.full > 0 && cfg.empty > cfg.full;
+  float ppm = cfg.tdsScale > 0 && isfinite(v) ? cfg.tdsScale * ppmBase(v) : NAN;
+  JsonDocument doc;
+  doc["version"] = 3;
+  doc["device"] = "device01";
+  doc["session"] = session.load();
+  doc["peso_raw"] = nullptr;
+  doc["distancia_mm"] = nullptr;
+  doc["nivel_pct"] = nullptr;
+  doc["gramos"] = nullptr;
+  doc["ppm"] = nullptr;
+  if (weight.fresh())
+    doc["peso_raw"] = lround(weight.value() - cfg.tare);
+  if (isfinite(d))
+    doc["distancia_mm"] = lround(d);
+  if (foodCal && isfinite(d))
+    doc["nivel_pct"] =
+        lround(constrain((cfg.empty - d) * 100 / (cfg.empty - cfg.full), 0.f, 100.f));
+  if (isfinite(g))
+    doc["gramos"] = g;
+  if (between(ppm, 0, 1000))
+    doc["ppm"] = ppm;
+  doc["estados"]["gramos"] = !weight.fresh() ? "unavailable"
+                             : !weightCal    ? "pending"
+                             : isfinite(g)   ? "ok"
+                                             : "unavailable";
+  doc["estados"]["nivel_pct"] = !isfinite(d) ? "unavailable" : foodCal ? "ok" : "pending";
+  doc["estados"]["ppm"] = !tds.fresh()            ? "unavailable"
+                          : cfg.tdsScale == 0     ? "pending"
+                          : between(ppm, 0, 1000) ? "ok"
+                                                  : "unavailable";
+  doc["agua"] = !waterKnown() ? "unknown" : wet() ? "enough" : "low";
+  doc["tds_estado"] = !tds.fresh()                            ? "unavailable"
+                      : cfg.tdsScale == 0 || cfg.tdsHigh == 0 ? "pending"
+                      : !between(ppm, 0, 1000)                ? "unavailable"
+                      : between(ppm, cfg.tdsLow, cfg.tdsHigh) ? "normal"
+                                                              : "maintenance";
+  doc["estable"] = stableWeight();
+  doc["bajo_pct"] = cfg.low;
+  doc["modo"] = mode == CLOSING         ? (waterCycle ? "closing_water" : "closing_food")
+                : mode == SERVING_FOOD  ? "food"
+                : mode == SERVING_WATER ? "water"
+                : mode == PUMP_RUNNING  ? "pump"
+                : mode == ERROR         ? "error"
+                                        : "idle";
+  doc["habilitado"] = armed;
+  doc["progreso"] = nullptr;
+  if (mode == SERVING_FOOD && !waterTest)
+    doc["progreso"] = constrain(progress * 100 / target, 0.f, 100.f);
+  if (mode == SERVING_WATER && !waterTest)
+    doc["progreso"] = constrain((millis() - started) * 100.f / (deadline - started), 0.f, 100.f);
+  outputPacket(doc, telemetry, true);
 }
-
 void setup() {
   Serial.begin(115200);
-  analogSetPinAttenuation(34, ADC_11db);
-  analogSetPinAttenuation(35, ADC_11db);
-  pinMode(13, OUTPUT);
-  digitalWrite(13, LOW);
-  for (int pin : {25, 26}) {
-    pinMode(pin, OUTPUT);
+  for (int pin : {PUMP, FOOD, WATER}) {
     digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
   }
-  for (int pin : aguaPins)
-    pinMode(pin, INPUT);
-  memoria.begin("chitito-v2");
-  if (memoria.getBytesLength("ajustes") == sizeof cal)
-    memoria.getBytes("ajustes", &cal, sizeof cal);
-  scale.begin(32, 33);
+  pinMode(LEVEL, INPUT_PULLUP);
+  analogSetPinAttenuation(34, ADC_11db);
+  nvs.begin("chitito-v3");
+  Settings stored;
+  if (nvs.getBytesLength("settings") == sizeof stored &&
+      nvs.getBytes("settings", &stored, sizeof stored) == sizeof stored && validSettings(stored))
+    cfg = stored;
+  scale.begin(17, 16);
   Wire.begin(21, 22);
   Wire.setClock(400000);
-  tof.setTimeout(100);
-  SPI.begin(18, 19, 23, 5);
-  lector.PCD_Init();
+  Wire.setTimeOut(20);
+  tof.setTimeout(40);
+  commands = xQueueCreate(4, sizeof(Packet));
+  reports = xQueueCreate(8, sizeof(Packet));
+  telemetry = xQueueCreate(1, sizeof(Packet));
+  if (!commands || !reports || !telemetry) {
+    Serial.println("Sin memoria para comunicación");
+    return;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -210,69 +439,91 @@ void setup() {
   tls.setCACert(MQTT_CA_CERT);
   tls.setHandshakeTimeout(3);
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  mqtt.setKeepAlive(30);
   mqtt.setSocketTimeout(3);
-  mqtt.setBufferSize(768);
+  mqtt.setBufferSize(1200);
+  mqtt.setCallback(receive);
+  xTaskCreate(network, "chitito-mqtt", 8192, nullptr, 1, nullptr);
 }
-
 void loop() {
-  static unsigned long hx, vl, analogico, envio, reintento, init = millis() - 5000;
-  static String linea;
-  unsigned long ahora = millis();
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == '\n') {
-      comando(linea);
-      linea = "";
-    } else if (linea.length() < 100)
-      linea += c;
+  static uint32_t hx = 0, tofAt = 0, retry = 0, levelAt = 0, oldSnapshot = 0, analogAt = 0;
+  static bool tofReady = false;
+  static String line;
+  static bool overflow = false;
+  uint32_t now = millis();
+  if (now - levelAt >= 20) {
+    if (now - levelAt > 150)
+      wetSamples = drySamples = 0;
+    levelAt = lastWetSample = now;
+    bool active = digitalRead(LEVEL) == LOW;
+    wetSamples = active ? min(5, wetSamples + 1) : 0;
+    drySamples = active ? 0 : min(5, drySamples + 1);
   }
-  if (ahora - hx >= 100 && scale.is_ready()) {
-    hx = ahora;
+  if (now - hx >= 80 && scale.is_ready()) {
+    hx = now;
     long v = scale.read();
     if (v <= -8388608 || v >= 8388607)
-      peso.limpiar();
+      weight.clear();
     else
-      peso.agregar(v);
+      weight.add(v);
   }
-  if (!tofListo && ahora - init >= 5000) {
-    init = ahora;
-    tofListo =
-        tof.init() && tof.setDistanceMode(VL53L1X::Short) && tof.setMeasurementTimingBudget(50000);
-    if (tofListo) {
-      tof.startContinuous(100);
-      vl = ahora;
+  tickActuators();
+  if (mode == IDLE || mode == ERROR) {
+    if (!tofReady && now - retry >= 3000) {
+      retry = now;
+      tofReady = tof.init() && tof.setDistanceMode(VL53L1X::Short) &&
+                 tof.setMeasurementTimingBudget(50000);
+      if (tofReady) {
+        tof.startContinuous(100);
+        tofAt = millis();
+      }
+    }
+    if (tofReady && tof.dataReady()) {
+      tofAt = millis();
+      uint16_t d = tof.read(false);
+      if (d && tof.ranging_data.range_status == VL53L1X::RangeValid)
+        distance.add(d);
+      else
+        distance.clear();
+    }
+    if (tofReady && millis() - tofAt > 600) {
+      distance.clear();
+      tofReady = false;
     }
   }
-  if (tofListo && tof.dataReady()) {
-    vl = ahora;
-    uint16_t v = tof.read(false);
-    if (tof.ranging_data.range_status == VL53L1X::RangeValid && v > 0)
-      distancia.agregar(v);
+  if (now - analogAt >= 100) {
+    analogAt = now;
+    int mv = analogReadMilliVolts(34);
+    if (mv > 0 && mv <= 2300)
+      tds.add(mv);
     else
-      distancia.limpiar();
+      tds.clear();
   }
-  if (tofListo && ahora - vl > 1800) {
-    tofListo = false;
-    distancia.limpiar();
+  Packet packet;
+  JsonDocument doc;
+  if (commands && xQueueReceive(commands, &packet, 0) == pdTRUE &&
+      !deserializeJson(doc, packet.text))
+    dispatch(doc.as<JsonObjectConst>(), false);
+  for (int i = 0; i < 64 && Serial.available(); i++) {
+    char c = Serial.read();
+    if (c == '\n') {
+      line.trim();
+      if (!overflow && line == "leer")
+        Serial.printf("HX %.0f, amplitud %.0f, estable %d, ToF %.0f mm, nivel GPIO %d, TDS %.0f "
+                      "mV, modo %d\n",
+                      weight.value(), weight.spread(), stableWeight(), distance.value(),
+                      digitalRead(LEVEL), tds.value(), mode);
+      else if (!overflow && !deserializeJson(doc, line))
+        dispatch(doc.as<JsonObjectConst>(), true);
+      line = "";
+      overflow = false;
+    } else if (line.length() < 400)
+      line += c;
+    else
+      overflow = true;
   }
-  if (ahora - analogico >= 200) {
-    analogico = ahora;
-    muestrearAgua();
-    tarjeta();
-  }
-  if (WiFi.status() == WL_CONNECTED && time(nullptr) > 1700000000 && !mqtt.connected() &&
-      ahora - reintento >= 5000) {
-    reintento = ahora;
-    if (mqtt.connect("device01", MQTT_USER, MQTT_PASSWORD, estado, 1, true, "offline"))
-      mqtt.publish(estado, "online", true);
-  }
-  if (mqtt.connected()) {
-    mqtt.loop();
-    if (ahora - envio >= 2000) {
-      envio = ahora;
-      publicar();
-    }
+  if (telemetry && now - oldSnapshot >= 500) {
+    oldSnapshot = now;
+    snapshot();
   }
   delay(1);
 }

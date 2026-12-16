@@ -15,6 +15,7 @@ class TelemetryIngestor
             if(!$retained && $payload==='online') $d->last_seen_at=now();
             $d->save();return false;
         }
+        if ($topic === $base.'/result') return !$retained && $this->result($payload);
         if($topic!==$base.'/telemetry') throw new InvalidArgumentException('Unexpected topic');
         if($retained) return false;
         if(strlen($payload)>2048) throw new InvalidArgumentException('Payload too large');
@@ -28,8 +29,9 @@ class TelemetryIngestor
             $values[$field]=$v;
         }
         if (array_key_exists('version',$data)) {
-            if ($data['version'] !== 2) throw new InvalidArgumentException('Unsupported telemetry version');
-            $values += $this->sensorValues($data);
+            if ($data['version'] === 3) $values += $this->currentSensors($data);
+            elseif ($data['version'] !== 2) throw new InvalidArgumentException('Unsupported telemetry version');
+            else $values += $this->sensorValues($data);
         }
         DB::transaction(function() use($values){
             $d=Device::where('identifier',config('chitito.device'))->lockForUpdate()->firstOrFail();
@@ -73,5 +75,55 @@ class TelemetryIngestor
         return ['gramos'=>$data['gramos'],'agua_pct'=>$data['agua_pct'],'ppm'=>$data['ppm'],
             'sensores'=>['estados'=>array_intersect_key($states,$rules),'agua_tramo'=>$step,'bajo_pct'=>$states['nivel_pct']==='ok'?$low:null,
                          'lector'=>$lector,'claridad'=>$data['claridad'],'mascota'=>$pet]];
+    }
+
+    private function currentSensors(array $data): array
+    {
+        $states=$data['estados']??null;
+        if (!is_array($states)) throw new InvalidArgumentException('Missing sensor states');
+        foreach (['gramos'=>5000,'nivel_pct'=>100,'ppm'=>1000] as $field=>$max) {
+            $state=$states[$field]??null;
+            $value=$data[$field]??null;
+            if (!in_array($state,['ok','pending','unavailable'],true)
+                || ($state==='ok' ? !$this->bounded($value,$max) : $value!==null)) {
+                throw new InvalidArgumentException('Invalid sensor reading');
+            }
+        }
+        $session=$data['session']??null;
+        if (!is_int($session) || $session<0 || $session>4294967295
+            || !is_bool($data['estable']??null) || !is_bool($data['habilitado']??null)
+            || !$this->bounded($data['bajo_pct']??null,100)
+            || (isset($data['progreso']) && !$this->bounded($data['progreso'],100))
+            || !in_array($data['agua']??null,['unknown','low','enough'],true)
+            || !in_array($data['tds_estado']??null,['pending','normal','maintenance','unavailable'],true)
+            || !in_array($data['modo']??null,['idle','food','water','pump','closing_water','closing_food','error'],true)) {
+            throw new InvalidArgumentException('Invalid device state');
+        }
+        if (in_array($data['tds_estado'],['normal','maintenance'],true) && $states['ppm']!=='ok')
+            throw new InvalidArgumentException('Invalid TDS state');
+        return ['gramos'=>$data['gramos']??null,'ppm'=>$data['ppm']??null,
+            'sensores'=>array_intersect_key($data,array_flip(['estados','agua','tds_estado','modo','habilitado','estable','session','bajo_pct','progreso']))];
+    }
+
+    private function bounded(mixed $value, int $max): bool
+    {
+        return (is_int($value) || is_float($value)) && $value>=0 && $value<=$max;
+    }
+
+    private function result(string $payload): bool
+    {
+        if (strlen($payload)>512) return false;
+        $data=json_decode($payload,true);
+        $id=$data['id']??null;
+        $state=$data['state']??null;
+        $amount=$data['amount']??null;
+        $error=$data['error']??null;
+        if (!is_int($id) || $id<1 || !in_array($state,['running','done','failed','rejected'],true)
+            || ($amount!==null && !$this->bounded($amount,5000))
+            || ($error!==null && (!is_string($error) || !preg_match('/^[a-z_]{1,64}$/D',$error)))) return false;
+        $device=Device::where('identifier',config('chitito.device'))->firstOrFail();
+        return DB::table('operations')->where('device_id',$device->id)->where('id',$id)
+            ->whereIn('state',$state==='running'?['sent','uncertain']:['sent','uncertain','running'])
+            ->update(['state'=>$state,'amount'=>$amount,'error'=>$error,'updated_at'=>now()])===1;
     }
 }

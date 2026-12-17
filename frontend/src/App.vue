@@ -35,11 +35,11 @@ const waterCards = computed(() => ({
 function reading(row, field) {
   if (!row) return 'Sin información'
   if (field === 'agua') return waterIndicator(row,field)?.text || 'Sin información'
-  if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Calibración pendiente' : 'Sin información'
+  if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Sensor desconectado' : 'Sin información'
   const status = row.sensores.estados?.[field]
   if (field === 'ppm' && status !== 'ok' && waterIndicator(row,field))
     return waterIndicator(row,field).text
-  if (status !== 'ok') return {pending:'Calibración pendiente',unavailable:'Sensor no disponible'}[status] || 'Sin información'
+  if (status !== 'ok') return {pending:'Sensor desconectado',unavailable:'Sensor no disponible'}[status] || 'Sin información'
   return field === 'gramos' ? (row.gramos/1000).toFixed(3) : format(row[field])
 }
 function detail(row, field) {
@@ -106,7 +106,25 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article>
-      </section><Controls :online="state === 'online'" :status="latest?.sensores" /></template>
+      </section>
+      <section aria-label="Dispensado">
+        <h2>Dispensado</h2>
+        <div class="dispense-grid">
+          <article class="metric-card controls-card">
+            <h3>Croquetas</h3>
+            <p class="water-indicator bad"><span class="water-mark" aria-hidden="true">✕</span>Motor desconectado</p>
+            <label for="food-amount">Cantidad (g)</label>
+            <input id="food-amount" type="number" inputmode="numeric" disabled>
+            <button class="primary" type="button" disabled>Servir croquetas</button>
+          </article>
+          <article class="metric-card controls-card">
+            <h3>Agua</h3>
+            <p class="water-indicator bad"><span class="water-mark" aria-hidden="true">✕</span>Motor desconectado</p>
+            <button class="primary" type="button" disabled>Servir agua</button>
+          </article>
+        </div>
+      </section>
+      <Controls :online="state === 'online'" :status="latest?.sensores" /></template>
       <section class="data-section"><div class="section-heading"><div><h2>{{ tab === 'overview' ? 'La evolución de tus lecturas' : 'Mediciones almacenadas' }}</h2><p>{{ tab === 'overview' ? 'Promedios por intervalo · hora de Tijuana' : 'Lecturas originales · hora de Tijuana' }}</p></div><div class="range-picker"><label class="sr-only" for="range">Rango de fechas</label><select id="range" v-model="range" @change="range !== 'custom' && loadRange()"><option value="1">Última hora</option><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 días</option><option value="custom">Rango personalizado</option></select><button class="secondary" @click="loadRange()" :disabled="queryBusy">{{ queryBusy ? 'Consultando…' : 'Actualizar' }}</button></div></div>
       <form v-if="range === 'custom'" class="custom-range" @submit.prevent="loadRange()"><label>Desde<input v-model="customFrom" type="datetime-local" required></label><label>Hasta<input v-model="customTo" type="datetime-local" required></label><button class="primary" :disabled="queryBusy">Aplicar rango</button><small>Se utiliza la zona horaria de este navegador.</small></form>
       <p v-if="rangeError" class="form-error" role="alert">{{ rangeError }}</p>

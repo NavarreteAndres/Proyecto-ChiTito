@@ -157,3 +157,6 @@ button,select { min-height:44px }
 .water-mark { display:grid; place-items:center; width:1.5rem; height:1.5rem; flex:0 0 auto; border-radius:50%; background:#e4eedc; }
 .bad .water-mark { background:#fbeee7; }
 .metric-card .water-value { margin:.25rem 0 1rem; }
+
+.dispense-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 16rem),1fr)); gap:18px; }
+.dispense-grid h3,.dispense-grid .water-indicator { margin:0; }

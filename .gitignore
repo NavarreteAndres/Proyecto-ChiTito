@@ -76,3 +76,8 @@ id_ed25519*
 *.env.*
 **/.envrc
 !**/.env.example
+
+# Material local que no forma parte del código fuente publicado
+*.md
+!/README.md
+/Talleres/

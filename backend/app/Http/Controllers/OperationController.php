@@ -35,9 +35,41 @@ class OperationController
         ];
     }
 
+    private const CALIBRATIONS = ['tare','weight','empty','full','tds','tds_limits'];
+
+    private function fullCalibrationOpen(): bool
+    {
+        return now()->timestamp < (int)config('chitito.calibration_until');
+    }
+
+    public function calibration()
+    {
+        $rows = DB::table('operations')
+            ->join('devices','devices.id','=','operations.device_id')
+            ->where('devices.identifier', config('chitito.device'))
+            ->whereIn('operations.type',self::CALIBRATIONS)->latest('operations.id')->limit(12)
+            ->get(['operations.id','operations.type','operations.state','operations.error',
+                'operations.created_at','operations.expires_at']);
+        return response()->json(['open'=>$this->fullCalibrationOpen(),'history'=>$rows])
+            ->header('Cache-Control','no-store');
+    }
+
+    public function calibrate(Request $request)
+    {
+        $type = $request->input('type');
+        abort_unless(in_array($type,self::CALIBRATIONS,true),403);
+        abort_unless($type==='tare' || $this->fullCalibrationOpen(),403,'El panel de calibración está cerrado.');
+        $device = Device::where('identifier', config('chitito.device'))->firstOrFail();
+        return $this->dispatchOperation($request,$device,true);
+    }
+
     public function store(Request $request)
     {
-        $device = $this->authorizeOperator($request);
+        return $this->dispatchOperation($request,$this->authorizeOperator($request));
+    }
+
+    private function dispatchOperation(Request $request, Device $device, bool $publicCalibration = false)
+    {
         $rules = [
             'tare'=>[], 'empty'=>[], 'full'=>[],
             'stability'=>['value'=>'required|integer|between:1,100000'],
@@ -65,12 +97,20 @@ class OperationController
 
         $c = config('chitito.mqtt');
         abort_unless(!empty($c['publisher']) && !empty($c['publisher_password']) && !empty($c['host']), 503, 'Publicador no configurado.');
-        [$id, $session, $expires] = DB::transaction(function () use ($device,$type,$params) {
+        [$id, $session, $expires] = DB::transaction(function () use ($device,$type,$params,$publicCalibration) {
             $locked = Device::lockForUpdate()->findOrFail($device->id);
             $latest = $locked->measurements()->latest('received_at')->latest('id')->first();
             $session = $latest?->sensores['session'] ?? 0;
             abort_unless($locked->connectionState()==='online' && $session &&
                 $latest->received_at->gt(now()->subSeconds(8)), 409, 'ESP32 sin sesiÃ³n de control reciente.');
+            if ($publicCalibration) {
+                abort_unless(($latest->sensores['habilitado']??null)===false &&
+                    ($latest->sensores['modo']??null)==='idle',409,
+                    'La calibración requiere que los actuadores estén deshabilitados.');
+                abort_if(DB::table('operations')->where('device_id',$device->id)
+                    ->whereIn('type',self::CALIBRATIONS)->where('created_at','>',now()->subSeconds(4))
+                    ->exists(),429,'Espera unos segundos entre ajustes.');
+            }
             $waiting = DB::table('operations')->where('device_id',$device->id)
                 ->whereIn('state',['sent','running','uncertain'])->where('created_at','>',now()->subSeconds(45))->exists();
             abort_if($waiting,409,'Hay una operaciÃ³n pendiente de confirmaciÃ³n.');

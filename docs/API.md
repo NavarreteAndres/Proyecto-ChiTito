@@ -35,3 +35,5 @@ Con firmware v2, latest e history incluyen gramos, agua_pct, ppm y sensores (est
 ## Control v3
 
 GET y POST /api/operations requieren credencial de operador. POST recibe type y params y devuelve id; el estado final proviene de result. La telemetría v3 publica agua como unknown, low o enough, sin porcentajes, y expone los estados modo, habilitado, estable, progreso y tds_estado. Las columnas antiguas se conservan. Consulta [instalación](SENSORES.md).
+
+GET /api/calibration muestra ajustes recientes y si la ventana de calibración completa está abierta. POST /api/calibration admite la tara y, hasta CHITITO_CALIBRATION_UNTIL (fecha Unix en segundos), peso conocido, referencias de tolva y TDS. Requiere telemetría reciente y actuadores deshabilitados. Los resultados se guardan en operations. Las órdenes de dispensado permanecen protegidas en /api/operations.

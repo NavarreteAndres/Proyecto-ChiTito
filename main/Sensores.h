@@ -4,6 +4,8 @@
 #include <algorithm>
 
 constexpr int FOOD = 25, WATER = 26, PUMP = 13, LEVEL = 18;
+// XKC-Y25-V measured on this installation: HIGH with water, LOW without water.
+constexpr int LEVEL_WET = HIGH, LEVEL_DRY = LOW;
 struct ServoConfig {
   int closed, opened, fine;
   uint32_t travel, limit, noFlow;
@@ -86,11 +88,12 @@ struct Window {
 Window weight, distance, tds;
 byte wetSamples = 0, drySamples = 0;
 uint32_t lastWetSample = 0;
+bool highLevelVerified = false;
 bool waterKnown() {
-  return cfg.levelVerified && millis() - lastWetSample <= 150 &&
+  return highLevelVerified && cfg.levelVerified && millis() - lastWetSample <= 150 &&
          (wetSamples >= 5 || drySamples >= 5);
 }
-bool wet() { return waterKnown() && wetSamples >= 5 && digitalRead(LEVEL) == LOW; }
+bool wet() { return waterKnown() && wetSamples >= 5 && digitalRead(LEVEL) == LEVEL_WET; }
 float grams() {
   if (!cfg.tared || cfg.scale == 0)
     return NAN;

@@ -316,16 +316,20 @@ void dispatch(JsonObjectConst order, bool local) {
       waterReference = mv;
       outsideTracking = false;
     } else {
-      const int expected = type == "water_wet" ? LOW : HIGH;
+      const int expected = type == "water_wet" ? LEVEL_WET : LEVEL_DRY;
       const bool stable = millis() - lastWetSample <= 150 &&
-        (expected == LOW ? wetSamples >= 5 : drySamples >= 5);
+        (expected == LEVEL_WET ? wetSamples >= 5 : drySamples >= 5);
       if (!stable || digitalRead(LEVEL) != expected) {
         reply(id, "rejected", "water_level_not_detected");
         return;
       }
       if (levelCheck >= 0 && levelCheck != expected && millis() - levelCheckAt <= 1200000) {
         next.levelVerified = true;
-        if (!save(next)) { reply(id, "failed", "settings_not_saved"); return; }
+        if (!save(next) || nvs.putBool("water-high-ok", true) != sizeof(bool)) {
+          reply(id, "failed", "settings_not_saved");
+          return;
+        }
+        highLevelVerified = true;
         levelCheck = -1;
       } else {
         levelCheck = expected;
@@ -351,9 +355,7 @@ void dispatch(JsonObjectConst order, bool local) {
     next.low = num("low");
   } else if (type == "stability" && p["value"].is<uint32_t>() && between(value, 1, 100000)) {
     next.stableCounts = value;
-  } else if (type == "level_verified" && local && digitalRead(LEVEL) == LOW)
-    next.levelVerified = true;
-  else if (type == "tds" && between(value, 1, 1000) && tds.stable(20) && mv > 0)
+  } else if (type == "tds" && between(value, 1, 1000) && tds.stable(20) && mv > 0)
     next.tdsScale = value / ppmBase(mv);
   else if (type == "tds_limits" && between(value, 0, 999) &&
            between(num("high"), value + 1, 1000)) {
@@ -444,7 +446,7 @@ void snapshot() {
                           : between(ppm, 0, 1000) ? "ok"
                                                   : "unavailable";
   if (levelCheck >= 0 && millis() - levelCheckAt > 1200000) levelCheck = -1;
-  doc["agua_prueba"] = levelCheck == LOW ? "wet" : levelCheck == HIGH ? "dry" : "none";
+  doc["agua_prueba"] = levelCheck == LEVEL_WET ? "wet" : levelCheck == LEVEL_DRY ? "dry" : "none";
   doc["tds_cambio"] = waterTrend(v);
   doc["agua"] = !waterKnown() ? "unknown" : wet() ? "enough" : "low";
   doc["tds_estado"] = !tds.fresh()                            ? "unavailable"
@@ -474,9 +476,10 @@ void setup() {
     digitalWrite(pin, LOW);
     pinMode(pin, OUTPUT);
   }
-  pinMode(LEVEL, INPUT_PULLUP);
+  pinMode(LEVEL, INPUT_PULLDOWN);
   analogSetPinAttenuation(34, ADC_11db);
   nvs.begin("chitito-v3");
+  highLevelVerified = nvs.getBool("water-high-ok", false);
   waterReference = nvs.getFloat("water-ref", 0);
   Settings stored;
   if (nvs.getBytesLength("settings") == sizeof stored &&
@@ -516,7 +519,7 @@ void loop() {
     if (now - levelAt > 150)
       wetSamples = drySamples = 0;
     levelAt = lastWetSample = now;
-    bool active = digitalRead(LEVEL) == LOW;
+    bool active = digitalRead(LEVEL) == LEVEL_WET;
     wetSamples = active ? min(5, wetSamples + 1) : 0;
     drySamples = active ? 0 : min(5, drySamples + 1);
   }

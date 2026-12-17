@@ -11,19 +11,28 @@ const metrics = [
   {field:'gramos',label:'Alimento en el plato',unit:'kg',color:'#526b42'},
   {field:'nivel_pct',chart:'nivel_calibrado',label:'Alimento disponible',unit:'%',color:'#8d7b3d'},
   {field:'agua',label:'Nivel de agua'},
-  {field:'ppm',label:'Estado del agua según TDS'}
+  {field:'ppm',label:'Sólidos disueltos en el agua (TDS)',unit:'ppm',color:'#3e7168'}
 ]
 function reading(row, field) {
   if (!row) return 'Sin información'
   if (field === 'agua') return {enough:'Nivel suficiente',low:'Nivel bajo'}[row.sensores?.agua] || 'Sin información'
-  if (field === 'ppm') return {normal:'Agua en buen estado según TDS',maintenance:'Agua requiere mantenimiento',
-    pending:'Calibración pendiente',unavailable:'Lectura no disponible'}[row.sensores?.tds_estado] || 'Sin información'
   if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Calibración pendiente' : 'Sin información'
   const status = row.sensores.estados?.[field]
   if (status !== 'ok') return {pending:'Calibración pendiente',unavailable:'Sensor no disponible'}[status] || 'Sin información'
   return field === 'gramos' ? (row.gramos/1000).toFixed(3) : format(row[field])
 }
 function detail(row, field) {
+  if (field === 'ppm') {
+    const status = row?.sensores?.estados?.ppm
+    if (status === 'pending') return 'El sensor envía señal. Falta calibrarlo para mostrar ppm.'
+    if (status !== 'ok') return ''
+    const labels = {
+      normal: 'TDS dentro del rango habitual.',
+      maintenance: 'TDS fuera del rango habitual. Revisa el depósito.',
+      pending: 'Lectura disponible. Falta configurar el rango de aviso.'
+    }
+    return labels[row.sensores.tds_estado] || ''
+  }
   if (row?.sensores?.estados?.[field] !== 'ok') return ''
   if (field === 'nivel_pct') return row.nivel_pct === 0 ? 'Depósito vacío' : row.nivel_pct <= row.sensores.bajo_pct ? 'Nivel bajo' : 'Alimento suficiente'
   if (field === 'gramos') return row.gramos === 0 ? 'Plato vacío' : row.sensores.estable === false ? 'Lectura inestable' : ''
@@ -80,6 +89,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
         <div class="metric-label">{{ metric.label }}</div>
         <div :class="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
+        <p v-if="metric.field === 'ppm'">El TDS mide sólidos disueltos. No detecta microbios ni determina si el agua es potable.</p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article>
       </section><Controls :online="state === 'online'" :status="latest?.sensores" /></template>

@@ -24,7 +24,6 @@ function reading(row, field) {
 function detail(row, field) {
   if (field === 'ppm') {
     const status = row?.sensores?.estados?.ppm
-    if (status === 'pending') return 'El sensor envía señal. Falta calibrarlo para mostrar ppm.'
     if (status !== 'ok') return ''
     const labels = {
       normal: 'TDS dentro del rango habitual.',
@@ -89,7 +88,6 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
         <div class="metric-label">{{ metric.label }}</div>
         <div :class="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
-        <p v-if="metric.field === 'ppm'">El TDS mide sólidos disueltos. No detecta microbios ni determina si el agua es potable.</p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article>
       </section><Controls :online="state === 'online'" :status="latest?.sensores" /></template>

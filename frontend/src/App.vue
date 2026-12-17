@@ -13,24 +13,33 @@ const metrics = [
   {field:'agua',label:'Nivel de agua'},
   {field:'ppm',label:'Sólidos disueltos en el agua (TDS)',unit:'ppm',color:'#3e7168'}
 ]
+const waterTrendLabels = {
+  similar:'Similar al agua de llenado',
+  changed:'Cambio detectado respecto al llenado',
+  checking:'Verificando cambio',
+  unavailable:'Sin comparación disponible'
+}
 function reading(row, field) {
   if (!row) return 'Sin información'
   if (field === 'agua') return {enough:'Nivel suficiente',low:'Nivel bajo'}[row.sensores?.agua] || 'Sin información'
   if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Calibración pendiente' : 'Sin información'
   const status = row.sensores.estados?.[field]
+  if (field === 'ppm' && status !== 'ok' && waterTrendLabels[row.sensores?.tds_cambio])
+    return waterTrendLabels[row.sensores.tds_cambio]
   if (status !== 'ok') return {pending:'Calibración pendiente',unavailable:'Sensor no disponible'}[status] || 'Sin información'
   return field === 'gramos' ? (row.gramos/1000).toFixed(3) : format(row[field])
 }
 function detail(row, field) {
   if (field === 'ppm') {
     const status = row?.sensores?.estados?.ppm
-    if (status !== 'ok') return ''
+    const trend = waterTrendLabels[row?.sensores?.tds_cambio]
+    if (status !== 'ok') return trend ? 'Comparación relativa con el agua registrada.' : ''
     const labels = {
       normal: 'TDS dentro del rango habitual.',
       maintenance: 'TDS fuera del rango habitual. Revisa el depósito.',
       pending: 'Lectura disponible. Falta configurar el rango de aviso.'
     }
-    return labels[row.sensores.tds_estado] || ''
+    return trend || labels[row.sensores.tds_estado] || ''
   }
   if (row?.sensores?.estados?.[field] !== 'ok') return ''
   if (field === 'nivel_pct') return row.nivel_pct === 0 ? 'Depósito vacío' : row.nivel_pct <= row.sensores.bajo_pct ? 'Nivel bajo' : 'Alimento suficiente'

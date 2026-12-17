@@ -95,6 +95,8 @@ class TelemetryIngestor
             || !$this->bounded($data['bajo_pct']??null,100)
             || (isset($data['progreso']) && !$this->bounded($data['progreso'],100))
             || !in_array($data['agua']??null,['unknown','low','enough'],true)
+            || (isset($data['agua_prueba']) && !in_array($data['agua_prueba'],['none','wet','dry'],true))
+            || (isset($data['tds_cambio']) && !in_array($data['tds_cambio'],['pending','unavailable','similar','changed','checking'],true))
             || !in_array($data['tds_estado']??null,['pending','normal','maintenance','unavailable'],true)
             || !in_array($data['modo']??null,['idle','food','water','pump','closing_water','closing_food','error'],true)) {
             throw new InvalidArgumentException('Invalid device state');
@@ -102,7 +104,7 @@ class TelemetryIngestor
         if (in_array($data['tds_estado'],['normal','maintenance'],true) && $states['ppm']!=='ok')
             throw new InvalidArgumentException('Invalid TDS state');
         return ['gramos'=>$data['gramos']??null,'ppm'=>$data['ppm']??null,
-            'sensores'=>array_intersect_key($data,array_flip(['estados','agua','tds_estado','modo','habilitado','estable','session','bajo_pct','progreso']))];
+            'sensores'=>array_intersect_key($data,array_flip(['estados','agua','tds_estado','modo','habilitado','estable','session','bajo_pct','progreso','agua_prueba','tds_cambio']))];
     }
 
     private function bounded(mixed $value, int $max): bool

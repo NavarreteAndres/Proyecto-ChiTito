@@ -35,7 +35,7 @@ class OperationController
         ];
     }
 
-    private const CALIBRATIONS = ['tare','weight','empty','full','tds','tds_limits','stability'];
+    private const CALIBRATIONS = ['tare','weight','empty','full','tds','tds_limits','stability','water_dry','water_wet','water_reference'];
 
     private function fullCalibrationOpen(): bool
     {
@@ -72,6 +72,7 @@ class OperationController
     {
         $rules = [
             'tare'=>[], 'empty'=>[], 'full'=>[],
+            'water_dry'=>[], 'water_wet'=>[], 'water_reference'=>[],
             'stability'=>['value'=>'required|integer|between:1,100000'],
             'weight'=>['value'=>'required|numeric|between:1,5000'],
             'thresholds'=>['value'=>'required|numeric|between:0,100','low'=>'required|numeric|between:1,99'],
@@ -110,6 +111,10 @@ class OperationController
                 abort_if(DB::table('operations')->where('device_id',$device->id)
                     ->whereIn('type',self::CALIBRATIONS)->where('created_at','>',now()->subSeconds(4))
                     ->exists(),429,'Espera unos segundos entre ajustes.');
+            }
+            if (in_array($type,['water_dry','water_wet','water_reference'],true)) {
+                abort_unless(isset($latest->sensores['agua_prueba']),409,
+                    'El ESP32 todavía necesita la actualización de agua.');
             }
             $waiting = DB::table('operations')->where('device_id',$device->id)
                 ->whereIn('state',['sent','running','uncertain'])->where('created_at','>',now()->subSeconds(45))->exists();

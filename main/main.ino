@@ -179,6 +179,31 @@ void tickActuators() {
     digitalWrite(PUMP, HIGH);
   }
 }
+// Separate NVS key keeps existing food and water settings compatible.
+float waterReference = 0;
+int levelCheck = -1;
+uint32_t levelCheckAt = 0, outsideSince = 0;
+bool outsideTracking = false;
+
+const char *waterTrend(float mv) {
+  if (!between(waterReference, 1, 2300)) return "pending";
+  if (!wet() || !isfinite(mv)) {
+    outsideTracking = false;
+    return "unavailable";
+  }
+  // Minimum signal difference and persistence suppress brief fluctuations.
+  const float deviation = abs(mv - waterReference);
+  if (deviation <= max(20.f, waterReference * 0.15f)) {
+    outsideTracking = false;
+    return "similar";
+  }
+  if (!outsideTracking) {
+    outsideTracking = true;
+    outsideSince = millis();
+  }
+  return millis() - outsideSince >= 10000 ? "changed" : "checking";
+}
+
 void dispatch(JsonObjectConst order, bool local) {
   uint64_t id = 0;
   if (!local) {
@@ -277,6 +302,39 @@ void dispatch(JsonObjectConst order, bool local) {
   }
 
   float raw = weight.value(), mm = distance.value(), mv = tds.value();
+  if (type == "water_dry" || type == "water_wet" || type == "water_reference") {
+    if (armed) { reply(id, "rejected", "actuator_interlock"); return; }
+    if (type == "water_reference") {
+      if (!wet() || !tds.stable(20) || !between(mv, 1, 2300)) {
+        reply(id, "rejected", "water_reference_unstable");
+        return;
+      }
+      if (nvs.putFloat("water-ref", mv) != sizeof(float)) {
+        reply(id, "failed", "settings_not_saved");
+        return;
+      }
+      waterReference = mv;
+      outsideTracking = false;
+    } else {
+      const int expected = type == "water_wet" ? LOW : HIGH;
+      const bool stable = millis() - lastWetSample <= 150 &&
+        (expected == LOW ? wetSamples >= 5 : drySamples >= 5);
+      if (!stable || digitalRead(LEVEL) != expected) {
+        reply(id, "rejected", "water_level_not_detected");
+        return;
+      }
+      if (levelCheck >= 0 && levelCheck != expected && millis() - levelCheckAt <= 1200000) {
+        next.levelVerified = true;
+        if (!save(next)) { reply(id, "failed", "settings_not_saved"); return; }
+        levelCheck = -1;
+      } else {
+        levelCheck = expected;
+        levelCheckAt = millis();
+      }
+    }
+    reply(id, "done");
+    return;
+  }
   if (type == "tare" && stableWeight()) {
     next.tare = lround(raw);
     next.tared = true;
@@ -385,6 +443,9 @@ void snapshot() {
                           : cfg.tdsScale == 0     ? "pending"
                           : between(ppm, 0, 1000) ? "ok"
                                                   : "unavailable";
+  if (levelCheck >= 0 && millis() - levelCheckAt > 1200000) levelCheck = -1;
+  doc["agua_prueba"] = levelCheck == LOW ? "wet" : levelCheck == HIGH ? "dry" : "none";
+  doc["tds_cambio"] = waterTrend(v);
   doc["agua"] = !waterKnown() ? "unknown" : wet() ? "enough" : "low";
   doc["tds_estado"] = !tds.fresh()                            ? "unavailable"
                       : cfg.tdsScale == 0 || cfg.tdsHigh == 0 ? "pending"
@@ -416,6 +477,7 @@ void setup() {
   pinMode(LEVEL, INPUT_PULLUP);
   analogSetPinAttenuation(34, ADC_11db);
   nvs.begin("chitito-v3");
+  waterReference = nvs.getFloat("water-ref", 0);
   Settings stored;
   if (nvs.getBytesLength("settings") == sizeof stored &&
       nvs.getBytes("settings", &stored, sizeof stored) == sizeof stored && validSettings(stored))

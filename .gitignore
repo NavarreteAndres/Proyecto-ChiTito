@@ -80,4 +80,4 @@ id_ed25519*
 # Material local que no forma parte del código fuente publicado
 *.md
 !/README.md
-/Talleres/
+/Talleres/*.workspace

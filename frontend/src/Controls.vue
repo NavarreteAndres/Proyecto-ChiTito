@@ -4,6 +4,7 @@ const props = defineProps({ online:Boolean, status:Object })
 const items = {
   tare:['Ajustar peso de plato'],
   weight:['Calibrar báscula',['value','Masa conocida (g)',1,5000]],
+  stability:['Ajustar tolerancia de estabilidad',['value','Variación máxima (cuentas del sensor)',1,100000]],
   empty:['Registrar tolva vacía'],
   full:['Registrar tolva llena'],
   tds:['Calibrar TDS',['value','Solución patrón (ppm)',1,1000]],
@@ -23,6 +24,10 @@ async function request(body) {
     signal:AbortSignal.timeout(10000)
   })
   const data=await r.json()
+  if (r.status === 429) {
+    const seconds = Number(r.headers.get('Retry-After'))
+    throw new Error(seconds > 0 ? `Espera ${seconds} segundos antes de volver a intentar.` : 'Espera unos segundos antes de volver a intentar.')
+  }
   if(!r.ok) throw new Error(Object.values(data.errors || {}).flat()[0] || data.message || 'No se pudo guardar el ajuste.')
   return data
 }
@@ -61,6 +66,7 @@ onBeforeUnmount(()=>clearInterval(timer))
     <h2>{{ full ? 'Calibración y ajustes' : 'Peso del plato' }}</h2>
     <p>Vacía el plato antes de ajustar el peso a cero.</p>
     <button class="primary" :disabled="blocked || busy" @click="send('tare',{})">Ajustar peso de plato</button>
+    <p v-if="!blocked && status?.estable === false">La báscula aún detecta variaciones. Deja el plato quieto y comprueba que no roce la carcasa.</p>
     <p v-if="blocked">{{ online ? 'Deshabilita los actuadores para hacer ajustes.' : 'El dispensador está desconectado.' }}</p>
     <p v-if="error" role="alert" class="notice warning">{{ error }}</p>
     <p v-if="!full && latestTare" role="status">{{ label(latestTare) }}</p>

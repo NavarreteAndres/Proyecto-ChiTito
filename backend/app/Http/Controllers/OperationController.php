@@ -35,7 +35,7 @@ class OperationController
         ];
     }
 
-    private const CALIBRATIONS = ['tare','weight','empty','full','tds','tds_limits'];
+    private const CALIBRATIONS = ['tare','weight','empty','full','tds','tds_limits','stability'];
 
     private function fullCalibrationOpen(): bool
     {

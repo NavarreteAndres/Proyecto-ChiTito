@@ -150,3 +150,10 @@ button,select { min-height:44px }
 @media (max-width: 760px) {
   .operator-panel .metric-grid { grid-template-columns: minmax(0,1fr); }
 }
+
+.water-indicator { display:flex; gap:.65rem; align-items:center; margin:1rem 0; font-size:1.15rem; font-weight:600; }
+.water-indicator.good { color:#3f583e; }
+.water-indicator.bad { color:#963822; }
+.water-mark { display:grid; place-items:center; width:1.5rem; height:1.5rem; flex:0 0 auto; border-radius:50%; background:#e4eedc; }
+.bad .water-mark { background:#fbeee7; }
+.metric-card .water-value { margin:.25rem 0 1rem; }

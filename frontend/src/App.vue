@@ -11,36 +11,38 @@ const metrics = [
   {field:'gramos',label:'Alimento en el plato',unit:'kg',color:'#526b42'},
   {field:'nivel_pct',chart:'nivel_calibrado',label:'Alimento disponible',unit:'%',color:'#8d7b3d'},
   {field:'agua',label:'Nivel de agua'},
-  {field:'ppm',label:'Sólidos disueltos en el agua (TDS)',unit:'ppm',color:'#3e7168'}
+  {field:'ppm',label:'Estado del agua (TDS)',unit:'ppm',color:'#3e7168'}
 ]
-const waterTrendLabels = {
-  similar:'Similar al agua de llenado',
-  changed:'Cambio detectado respecto al llenado',
-  checking:'Verificando cambio',
-  unavailable:'Sin comparación disponible'
+function waterIndicator(row, field) {
+  const sensors = row?.sensores
+  if (field === 'agua') {
+    if (sensors?.agua === 'enough') return { text:'Nivel suficiente', tone:'good' }
+    if (sensors?.agua === 'low') return { text:'Nivel bajo', tone:'bad' }
+  }
+  if (field !== 'ppm' || !sensors) return null
+  if (sensors.tds_cambio === 'changed' || sensors.tds_estado === 'maintenance')
+    return { text:'Revisar agua', tone:'bad' }
+  if (sensors.tds_cambio === 'checking') return { text:'Verificando cambio' }
+  if (sensors.tds_cambio === 'unavailable') return { text:'Sin comparación disponible' }
+  if (sensors.tds_cambio === 'similar' || sensors.tds_estado === 'normal')
+    return { text:'Agua en buen estado', tone:'good' }
+  return null
 }
+const waterCards = computed(() => ({
+  agua:waterIndicator(latest.value,'agua'),
+  ppm:waterIndicator(latest.value,'ppm')
+}))
 function reading(row, field) {
   if (!row) return 'Sin información'
-  if (field === 'agua') return {enough:'Nivel suficiente',low:'Nivel bajo'}[row.sensores?.agua] || 'Sin información'
+  if (field === 'agua') return waterIndicator(row,field)?.text || 'Sin información'
   if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Calibración pendiente' : 'Sin información'
   const status = row.sensores.estados?.[field]
-  if (field === 'ppm' && status !== 'ok' && waterTrendLabels[row.sensores?.tds_cambio])
-    return waterTrendLabels[row.sensores.tds_cambio]
+  if (field === 'ppm' && status !== 'ok' && waterIndicator(row,field))
+    return waterIndicator(row,field).text
   if (status !== 'ok') return {pending:'Calibración pendiente',unavailable:'Sensor no disponible'}[status] || 'Sin información'
   return field === 'gramos' ? (row.gramos/1000).toFixed(3) : format(row[field])
 }
 function detail(row, field) {
-  if (field === 'ppm') {
-    const status = row?.sensores?.estados?.ppm
-    const trend = waterTrendLabels[row?.sensores?.tds_cambio]
-    if (status !== 'ok') return trend ? 'Comparación relativa con el agua registrada.' : ''
-    const labels = {
-      normal: 'TDS dentro del rango habitual.',
-      maintenance: 'TDS fuera del rango habitual. Revisa el depósito.',
-      pending: 'Lectura disponible. Falta configurar el rango de aviso.'
-    }
-    return trend || labels[row.sensores.tds_estado] || ''
-  }
   if (row?.sensores?.estados?.[field] !== 'ok') return ''
   if (field === 'nivel_pct') return row.nivel_pct === 0 ? 'Depósito vacío' : row.nivel_pct <= row.sensores.bajo_pct ? 'Nivel bajo' : 'Alimento suficiente'
   if (field === 'gramos') return row.gramos === 0 ? 'Plato vacío' : row.sensores.estable === false ? 'Lectura inestable' : ''
@@ -95,7 +97,12 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
       <p v-if="state !== 'online' && latest" class="notice">Estas son las últimas mediciones recibidas; ya no se consideran actuales.</p><p v-if="!latest" class="notice">Todavía no hay lecturas. Los valores aparecerán cuando el dispensador envíe mediciones.</p>
       <template v-if="tab === 'overview'"><section class="metric-grid"><article v-for="metric in metrics" :key="metric.field" class="metric-card">
         <div class="metric-label">{{ metric.label }}</div>
-        <div :class="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit">{{ metric.unit }}</small></div>
+        <div v-if="waterCards[metric.field]" class="water-indicator" :class="state === 'online' && waterCards[metric.field].tone">
+          <span v-if="state === 'online' && waterCards[metric.field].tone" class="water-mark" aria-hidden="true">{{ waterCards[metric.field].tone === 'good' ? '✓' : '✕' }}</span>
+          <span>{{ waterCards[metric.field].text }}</span>
+        </div>
+        <p v-if="waterCards[metric.field] && metric.field === 'ppm' && latest?.sensores?.estados?.ppm === 'ok'" class="water-value">{{ format(latest.ppm) }} ppm</p>
+        <div v-if="!waterCards[metric.field]" :class="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article>

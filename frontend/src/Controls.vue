@@ -1,19 +1,36 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { operationLabel } from './api'
-const props = defineProps({ status:Object, online:Boolean, send:Function, operations:{type:Array,default:()=>[]} })
+const props = defineProps({ measurement:Object, status:Object, online:Boolean, send:Function, operations:{type:Array,default:()=>[]} })
 const fields = {
   weight:[['value','Masa conocida (g)']],
   thresholds:[['value','Banda de cero (g)'],['low','Aviso de alimento bajo (%)']],
-  stability:[['value','Tolerancia de estabilidad (cuentas)']],
+  stability:[['value','Margen de estabilidad (cuentas)']],
   food_servo:[['closed','Ángulo cerrado (°)'],['opened','Ángulo abierto (°)'],
     ['travel','Tiempo de cierre (ms)'],['limit','Duración máxima (ms)'],
     ['maximum','Límite de porción (g)'],['no_flow','Espera sin caída de alimento (ms)'],
     ['tolerance','Tolerancia de porción (g)'],['fine_at','Apertura fina a partir de (g)'],['fine','Ángulo fino (°)']]
 }
 const actions = {weight:'Calibrar báscula',empty:'Registrar tolva vacía',full:'Registrar tolva llena',
-  thresholds:'Ajustar avisos y cero',stability:'Ajustar estabilidad'}
+  thresholds:'Ajustar avisos y cero',stability:'Ajustar margen de estabilidad'}
 const action=ref('weight'), values=ref({}), servo=ref({fine_at:0,fine:-1}), error=ref(''), busy=ref(false), lastId=ref(null)
+const scaleRaw=computed(()=>Number.isFinite(props.measurement?.peso_raw) ? props.measurement.peso_raw : null)
+const scaleSamples=ref([])
+const countsFormat=new Intl.NumberFormat('es-MX')
+watch([()=>props.online,()=>props.measurement?.received_at,scaleRaw],([online,receivedAt,value])=>{
+  const time=Date.parse(receivedAt)
+  if (!online || value===null || !Number.isFinite(time)) {
+    scaleSamples.value=[]
+    return
+  }
+  if (scaleSamples.value.at(-1)?.time===time) return
+  scaleSamples.value=[...scaleSamples.value.filter(sample=>sample.time>=time-15000),{time,value}]
+},{immediate:true})
+const scaleVariation=computed(()=>{
+  if (scaleSamples.value.length<2) return null
+  const counts=scaleSamples.value.map(sample=>sample.value)
+  return Math.max(...counts)-Math.min(...counts)
+})
 const result=computed(()=>props.operations.find(op=>op.id===lastId.value))
 const blocked=computed(()=>!props.online || busy.value || props.status?.modo!=='idle')
 const buttonSetup=computed(()=>typeof props.status?.food_ready==='boolean')
@@ -46,13 +63,25 @@ function tare(){
     <div class="dispense-grid">
       <article class="metric-card controls-card">
         <h2>Báscula y tolva</h2>
+        <section aria-label="Lectura de la báscula">
+          <div class="metric-label">{{ online ? 'Lectura de la báscula' : 'Última lectura de la báscula' }}</div>
+          <template v-if="scaleRaw!==null">
+            <div class="sensor-message">{{ countsFormat.format(scaleRaw) }} <small>cuentas</small></div>
+            <p v-if="online && typeof status?.estable==='boolean'">
+              {{ status.estable ? 'Lectura estable' : 'Lectura inestable' }}
+            </p>
+            <p v-if="scaleVariation!==null">Variación reciente (hasta 15 s) · {{ countsFormat.format(scaleVariation) }} cuentas</p>
+          </template>
+          <p v-else>Sin lectura de la báscula.</p>
+        </section>
         <button class="primary" :disabled="blocked" @click="tare">Tarar plato</button>
         <form class="controls-card compact-form" @submit.prevent="submit(action,values)">
           <label>Ajuste <select v-model="action" @change="values={}">
             <option v-for="(text,key) in actions" :key="key" :value="key">{{ text }}</option>
           </select></label>
           <label v-for="[key,label] in fields[action] || []" :key="key">{{ label }}
-            <input v-model.number="values[key]" type="number" step="any" required>
+            <input v-model.number="values[key]" type="number" :step="action==='stability' ? 1 : 'any'"
+              :min="action==='stability' ? 1 : undefined" :max="action==='stability' ? 100000 : undefined" required>
           </label>
           <button class="secondary" :disabled="blocked">{{ actions[action] }}</button>
         </form>

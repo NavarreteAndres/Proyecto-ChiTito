@@ -121,6 +121,9 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
         <div class="metric-label">{{ metric.label }}</div>
         <div :class="latest?.sensores?.estados?.[metric.field] === 'ok' ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok'">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
+        <p v-if="metric.field === 'gramos' && latest?.sensores?.estados?.gramos !== 'ok'">
+          <button class="secondary" @click="navigate('settings')">Ver lectura de la báscula</button>
+        </p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article></section>
       <section class="dispense-grid" aria-label="Actividad de las mascotas">
@@ -143,7 +146,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
             :send="send" :operations="operations" :seconds="summary?.rfid_seconds || 30"
             @history="petHistory" @changed="refreshControls()" />
           <FeedingHistory v-if="tab==='feeding'" :initial-pet="selectedPet" />
-          <Controls v-if="tab==='settings'" :online="online" :status="latest?.sensores" :send="send"
+          <Controls v-if="tab==='settings'" :online="online" :measurement="latest" :status="latest?.sensores" :send="send"
             :operations="operations" />
           <article v-if="tab==='dispense'" class="metric-card controls-card">
             <p v-if="gateBlock">{{ gateBlock }}</p>

@@ -179,7 +179,10 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
       </div>
       </template>
       <section v-if="!['overview','history'].includes(tab)" class="operator-panel">
-        <p v-if="!token" class="notice">Controles disponibles desde tu enlace privado.</p>
+        <template v-if="!token">
+          <Controls v-if="tab==='settings'" :online="online" :status="latest?.sensores" read-only />
+          <p v-else class="notice">Controles disponibles desde tu enlace privado.</p>
+        </template>
         <template v-else>
           <p><button class="secondary" @click="lock">Cerrar acceso</button></p>
           <PetsView v-if="tab==='pets'" :token="token" :online="online" :status="latest?.sensores"

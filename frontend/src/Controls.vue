@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { operationLabel } from './api'
-const props = defineProps({ status:Object, online:Boolean, send:Function, operations:Array })
+const props = defineProps({ status:Object, online:Boolean, send:Function, operations:{type:Array,default:()=>[]}, readOnly:Boolean })
 const fields = {
   weight:[['value','Masa conocida (g)']],
   thresholds:[['value','Banda de cero (g)'],['low','Aviso de alimento bajo (%)']],
@@ -15,9 +15,18 @@ const actions = {weight:'Calibrar báscula',empty:'Registrar tolva vacía',full:
   thresholds:'Ajustar avisos y cero',stability:'Ajustar estabilidad'}
 const action=ref('weight'), values=ref({}), servo=ref({fine_at:0,fine:-1}), error=ref(''), busy=ref(false), lastId=ref(null)
 const result=computed(()=>props.operations.find(op=>op.id===lastId.value))
-const blocked=computed(()=>!props.online || busy.value || props.status?.modo!=='idle')
+const blocked=computed(()=>props.readOnly || !props.online || busy.value || props.status?.modo!=='idle')
+const gateBlock=computed(()=>{
+  if(props.readOnly) return 'Abre tu acceso privado para hacer la prueba.'
+  if(!props.online) return 'ESP32 desconectado.'
+  if(props.status?.modo!=='idle') return 'Dispensador ocupado.'
+  if(!props.status?.habilitado) return 'Prueba deshabilitada. Habilítala por USB con el engranaje desacoplado.'
+  if(props.status?.gate_angle == null) return 'Falta registrar por USB el ángulo inicial de prueba.'
+  return ''
+})
+
 async function submit(type,params) {
-  if(blocked.value) return
+  if(blocked.value || (type==='gate_jog' && gateBlock.value)) return
   busy.value=true; error.value=''
   try { lastId.value=(await props.send(type,params)).id }
   catch(e){error.value=e.message}
@@ -31,7 +40,7 @@ function tare(){
 <template>
   <section class="operator-panel">
     <div class="dispense-grid">
-      <article class="metric-card controls-card">
+      <article v-if="!readOnly" class="metric-card controls-card">
         <h2>Báscula y tolva</h2>
         <button class="primary" :disabled="blocked" @click="tare">Tarar plato</button>
         <form class="controls-card compact-form" @submit.prevent="submit(action,values)">
@@ -47,12 +56,13 @@ function tare(){
       <article class="metric-card controls-card">
         <h2>Calibración de compuerta</h2>
         <p>Prueba supervisada con la tolva vacía y la cremallera desacoplada.</p>
-        <p>Ángulo de prueba: {{ status?.gate_angle ?? 'Sin referencia local' }}</p>
+        <p v-if="status?.gate_angle != null">Ángulo de prueba: {{ status.gate_angle }}°</p>
+        <p v-if="gateBlock" role="status">{{ gateBlock }}</p>
         <div class="range-picker">
-          <button class="secondary" :disabled="blocked || !status?.habilitado || status?.gate_angle == null" @click="submit('gate_jog',{value:-2})">−2°</button>
-          <button class="secondary" :disabled="blocked || !status?.habilitado || status?.gate_angle == null" @click="submit('gate_jog',{value:2})">+2°</button>
+          <button class="secondary" :disabled="busy || !!gateBlock" @click="submit('gate_jog',{value:-2})">−2°</button>
+          <button class="secondary" :disabled="busy || !!gateBlock" @click="submit('gate_jog',{value:2})">+2°</button>
         </div>
-        <form class="controls-card compact-form" @submit.prevent="submit('food_servo',servo)">
+        <form v-if="!readOnly" class="controls-card compact-form" @submit.prevent="submit('food_servo',servo)">
           <label v-for="[key,label] in fields.food_servo" :key="key">{{ label }}
             <input v-model.number="servo[key]" type="number" step="any" required>
           </label>

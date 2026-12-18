@@ -132,6 +132,8 @@ class TelemetryIngestor
         foreach (['estable','habilitado','rfid_ready','rfid_busy','rfid_crowded','servo_calibrated'] as $key) {
             if (!is_bool($data[$key]??null)) throw new InvalidArgumentException('Invalid device flag');
         }
+        if (array_key_exists('food_ready',$data) && !is_bool($data['food_ready']))
+            throw new InvalidArgumentException('Invalid serving readiness');
         $tags=$data['tags']??null;
         if (!is_array($tags) || !array_is_list($tags) || count($tags)>4 ||
             !in_array($data['modo']??null,['idle','food','closing_food','calibrating','error'],true) ||
@@ -143,7 +145,7 @@ class TelemetryIngestor
         return ['gramos'=>$data['gramos']??null,'sensores'=>[
             'estados'=>array_intersect_key($states,['gramos'=>true,'nivel_pct'=>true]),
         ]+array_intersect_key($data,array_flip(['session','estable','bajo_pct','modo','habilitado','progreso',
-            'rfid_ready','rfid_busy','servo_calibrated','gate_angle']))];
+            'rfid_ready','rfid_busy','servo_calibrated','gate_angle','food_ready']))];
     }
 
     private function feed(Device $device, array $data): bool

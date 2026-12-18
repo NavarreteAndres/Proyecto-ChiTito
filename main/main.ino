@@ -20,6 +20,8 @@ PubSubClient mqtt(tls);
 constexpr char statusTopic[] = "chitito/device01/status";
 constexpr char commandTopic[] = "chitito/device01/command";
 constexpr char resultTopic[] = "chitito/device01/result";
+constexpr int GATE_SETUP_BUTTON = 0;
+constexpr uint32_t GATE_SETUP_HOLD_MS = 3000, GATE_SETUP_WINDOW_MS = 5 * 60 * 1000;
 std::atomic<uint32_t> session{0};
 struct Packet {
   char text[1024];
@@ -28,7 +30,9 @@ QueueHandle_t commands, reports, telemetry;
 
 enum Mode { IDLE, SERVING_FOOD, CLOSING, CALIBRATING, ERROR };
 Mode mode = IDLE;
-bool armed = false, fine = false;
+bool armed = false, servingStopped = false, fine = false;
+bool armedWithButton = false;
+uint32_t gateSetupDeadline = 0;
 uint32_t deadline = 0, closedAt = 0, lastProgress = 0, motionEpoch = 0;
 Orders orders;
 uint64_t commandId = 0, enrollmentId = 0;
@@ -116,6 +120,48 @@ bool angle(int pin, int degrees) {
 }
 bool reached(uint32_t at) { return int32_t(millis() - at) >= 0; }
 
+bool readyToServe() { return !armed && !servingStopped && validFood(cfg.food); }
+
+void leaveGateSetup() {
+  armed = false;
+  armedWithButton = false;
+  jogPosition = -1;
+}
+
+void pollGateSetupButton(uint32_t now) {
+  static bool seenReleased = false, pressed = false;
+  static uint32_t pressedAt = 0;
+  if (armedWithButton && reached(gateSetupDeadline))
+    leaveGateSetup();
+
+  if (digitalRead(GATE_SETUP_BUTTON) == LOW) {
+    if (seenReleased && !pressed) {
+      pressed = true;
+      pressedAt = now;
+    }
+    return;
+  }
+
+  seenReleased = true;
+  if (!pressed)
+    return;
+  pressed = false;
+  if (now - pressedAt < GATE_SETUP_HOLD_MS || (mode != IDLE && mode != ERROR))
+    return;
+  if (armed) {
+    leaveGateSetup();
+    servingStopped = false;
+    return;
+  }
+  if (!session.load())
+    return;
+  mode = IDLE;
+  servingStopped = true;
+  armed = armedWithButton = true;
+  gateSetupDeadline = now + GATE_SETUP_WINDOW_MS;
+  jogPosition = 90;
+}
+
 void releaseServo() {
   ledcDetach(FOOD);
   pinMode(FOOD, OUTPUT);
@@ -142,7 +188,7 @@ void tickActuators() {
   if (mode == SERVING_FOOD) {
     const float weight = grams();
     const auto &servo = cfg.food;
-    if (!armed || (commandId && !session.load()) || !isfinite(weight) ||
+    if (servingStopped || !session.load() || !isfinite(weight) ||
         weight < initial - servo.tolerance || reached(deadline)) {
       closeGate("food_interlock");
     } else {
@@ -272,14 +318,17 @@ void dispatch(JsonObjectConst order, bool local) {
   }
   String type = order["type"] | "";
   if (local && type == "stop") {
-    armed = false;
+    leaveGateSetup();
+    servingStopped = true;
     tickActuators();
     return;
   }
   if (local && (type == "arm" || type == "reset") && (mode == IDLE || mode == ERROR)) {
+    leaveGateSetup();
     armed = type == "arm";
+    if (!armed)
+      servingStopped = false;
     mode = IDLE;
-    jogPosition = -1;
     return;
   }
   if (mode != IDLE) {
@@ -316,7 +365,7 @@ void dispatch(JsonObjectConst order, bool local) {
       return;
     }
     if (!angle(FOOD, jogPosition + int(value))) {
-      armed = false;
+      leaveGateSetup();
       reply(id, "failed", "servo_output");
       return;
     }
@@ -334,7 +383,7 @@ void dispatch(JsonObjectConst order, bool local) {
       return;
     }
     const auto &servo = cfg.food;
-    if (!armed || !validFood(servo)) {
+    if (local || !readyToServe()) {
       reply(id, "rejected", "actuator_not_ready");
       return;
     }
@@ -349,7 +398,7 @@ void dispatch(JsonObjectConst order, bool local) {
       return;
     }
     if (!angle(FOOD, servo.opened)) {
-      armed = false;
+      servingStopped = true;
       reply(id, "failed", "servo_output");
       return;
     }
@@ -456,6 +505,7 @@ void snapshot() {
         tags.add(o.uid);
   }
   doc["servo_calibrated"] = validFood(cfg.food);
+  doc["food_ready"] = readyToServe();
   doc["gate_angle"] = nullptr;
   if (jogPosition >= 0)
     doc["gate_angle"] = jogPosition;
@@ -474,6 +524,7 @@ void snapshot() {
 }
 void setup() {
   Serial.begin(115200);
+  pinMode(GATE_SETUP_BUTTON, INPUT_PULLUP);
   digitalWrite(FOOD, LOW);
   pinMode(FOOD, OUTPUT);
   nvs.begin("chitito-v4");
@@ -533,6 +584,7 @@ void loop() {
   static String line;
   static bool overflow = false;
   uint32_t now = millis();
+  pollGateSetupButton(now);
   if (now - hx >= 80 && scale.is_ready()) {
     hx = now;
     long v = scale.read();

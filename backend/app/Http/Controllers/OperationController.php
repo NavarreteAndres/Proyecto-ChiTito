@@ -72,7 +72,8 @@ class OperationController
                 $payload=['seconds'=>max(5,min(120,config('chitito.rfid_enrollment_seconds')))];
             }
             if ($type==='serve_food') {
-                abort_unless(($sensors['habilitado']??false) && ($sensors['servo_calibrated']??false)
+                $ready = $sensors['food_ready'] ?? $sensors['habilitado'] ?? false;
+                abort_unless($ready && ($sensors['servo_calibrated']??false)
                     && ($sensors['estable']??false) && ($sensors['estados']['gramos']??null)==='ok',409,
                     'La compuerta y la báscula deben estar calibradas y habilitadas.');
                 abort_if(!empty($locked->feeding_state['visit']),409,'Hay una visita al plato en curso.');

@@ -22,9 +22,19 @@ const authorized=ref(false), privateError=ref(''), summary=ref(null), operations
 const selectedPet=ref(null), chosen=ref('small'), portionEdit=ref({}), serving=ref(false), dispenseId=ref(null)
 const servingResult=computed(()=>operations.value.find(row=>row.id===dispenseId.value))
 const online=computed(()=>state.value==='online')
-const gateReady=computed(()=>online.value && latest.value?.sensores?.habilitado===true &&
-  latest.value?.sensores?.servo_calibrated===true && latest.value?.sensores?.modo==='idle' &&
-  latest.value?.sensores?.estable===true && latest.value?.sensores?.estados?.gramos==='ok')
+const gateBlock=computed(()=>{
+  const sensors = latest.value?.sensores
+  if (!online.value) return 'Dispensador desconectado.'
+  if (sensors?.modo === 'error') return 'El dispensador se detuvo por un error.'
+  if (sensors?.modo !== 'idle') return 'Dispensador ocupado.'
+  if (!sensors?.servo_calibrated) return 'Guarda las posiciones de apertura y cierre de la compuerta.'
+  if (sensors.estados?.gramos === 'pending') return 'Calibra la báscula para servir porciones en gramos.'
+  if (sensors.estados?.gramos !== 'ok') return 'Báscula no disponible.'
+  if (!sensors.estable) return 'Espera a que el peso del plato se estabilice.'
+  if ((sensors.food_ready ?? sensors.habilitado) !== true) return 'Servicio de croquetas deshabilitado.'
+  return ''
+})
+const gateReady=computed(()=>!gateBlock.value)
 const pendingOperation=computed(()=>operations.value.some(row=>
   ['sent','running','uncertain'].includes(row.state) && Date.now()-Date.parse(row.created_at.replace(' ','T')+'Z')<45000))
 async function refreshPrivate() {
@@ -220,7 +230,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
                 {{ text }} · {{ summary?.portions?.[key] ? summary.portions[key]+' g' : 'Sin configurar' }}
               </label>
             </fieldset>
-            <p v-if="!gateReady">Compuerta o báscula sin calibrar, deshabilitada o no disponible.</p>
+            <p v-if="gateBlock">{{ gateBlock }}</p>
             <button class="primary" :disabled="!authorized || !gateReady || !summary?.portions?.[chosen] || serving || pendingOperation" @click="dispense">Servir croquetas</button>
             <progress v-if="latest?.sensores?.modo==='food'" :value="latest.sensores.progreso" max="100" aria-label="Dispensado"></progress>
             <p v-if="dispenseId" role="status">{{ servingResult ? operationLabel(servingResult) : 'Esperando confirmación' }}<template v-if="servingResult?.amount!=null"> · {{ format(servingResult.amount) }} g servidos</template></p>

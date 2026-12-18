@@ -22,6 +22,8 @@ constexpr char commandTopic[] = "chitito/device01/command";
 constexpr char resultTopic[] = "chitito/device01/result";
 constexpr int GATE_SETUP_BUTTON = 0;
 constexpr int GATE_CENTER_ANGLE = 90;
+constexpr int FOOD_CLOSED_ANGLE = 30, FOOD_OPEN_ANGLE = 150;
+constexpr uint32_t FOOD_OPEN_MS = 2000, FOOD_CLOSE_SIGNAL_MS = 1000;
 constexpr uint32_t GATE_SETUP_HOLD_MS = 3000, GATE_SETUP_WINDOW_MS = 5 * 60 * 1000;
 std::atomic<uint32_t> session{0};
 struct Packet {
@@ -31,7 +33,7 @@ QueueHandle_t commands, reports, telemetry;
 
 enum Mode { IDLE, SERVING_FOOD, CLOSING, CALIBRATING, ERROR };
 Mode mode = IDLE;
-bool armed = false, servingStopped = false, fine = false;
+bool armed = false, servingStopped = false, fine = false, timedFood = false;
 bool armedWithButton = false;
 uint32_t gateSetupDeadline = 0;
 uint32_t deadline = 0, closedAt = 0, lastProgress = 0, motionEpoch = 0;
@@ -121,7 +123,8 @@ bool angle(int pin, int degrees) {
 }
 bool reached(uint32_t at) { return int32_t(millis() - at) >= 0; }
 
-bool readyToServe() { return !armed && !servingStopped && validFood(cfg.food); }
+bool servingEnabled() { return !armed && !servingStopped; }
+bool readyToServe() { return servingEnabled() && validFood(cfg.food); }
 
 void leaveGateSetup() {
   armed = false;
@@ -171,7 +174,8 @@ void releaseServo() {
 
 void closeGate(const char *why) {
   failure = why;
-  if (!angle(FOOD, cfg.food.closed))
+  const int closed = timedFood && !validFood(cfg.food) ? FOOD_CLOSED_ANGLE : cfg.food.closed;
+  if (!angle(FOOD, closed))
     failure = "servo_output";
   closedAt = millis();
   mode = CLOSING;
@@ -187,12 +191,17 @@ void tickActuators() {
     mode = IDLE;
   }
   if (mode == SERVING_FOOD) {
-    const float weight = grams();
-    const auto &servo = cfg.food;
-    if (servingStopped || !session.load() || !isfinite(weight) ||
-        weight < initial - servo.tolerance || reached(deadline)) {
+    if (servingStopped || !session.load()) {
       closeGate("food_interlock");
-    } else {
+    } else if (timedFood && reached(deadline)) {
+      closeGate(nullptr);
+    } else if (!timedFood) {
+      const float weight = grams();
+      const auto &servo = cfg.food;
+      if (!isfinite(weight) || weight < initial - servo.tolerance || reached(deadline)) {
+        closeGate("food_interlock");
+        return;
+      }
       const float added = weight - initial;
       if (added >= target - servo.tolerance)
         closeGate(nullptr);
@@ -208,26 +217,33 @@ void tickActuators() {
       }
     }
   }
-  if (mode == CLOSING && now - closedAt >= cfg.food.travel) {
-    const float end = grams();
-    float actual = NAN;
-    if (!isfinite(end) || !stableWeight()) {
-      if (now - closedAt < cfg.food.travel + 1200)
-        return;
-      if (!failure)
-        failure = "unstable_final_weight";
-    } else {
-      actual = max(0.f, end - initial);
-      if (!failure && abs(actual - target) > cfg.food.tolerance)
-        failure = "outside_tolerance";
-    }
-    releaseServo();
-    reply(commandId, failure ? "failed" : "done", failure, actual);
-    commandId = 0;
-    mode = failure ? ERROR : IDLE;
-    if (failure)
-      armed = false;
+  if (mode != CLOSING)
+    return;
+  const uint32_t closeSignal = timedFood && !validFood(cfg.food) ? FOOD_CLOSE_SIGNAL_MS : cfg.food.travel;
+  const uint32_t sinceClose = millis() - closedAt;
+  if (sinceClose < closeSignal)
+    return;
+  const float end = grams();
+  float actual = NAN;
+  if (timedFood) {
+    if (isfinite(initial) && isfinite(end) && stableWeight() && end >= initial)
+      actual = end - initial;
+  } else if (!isfinite(end) || !stableWeight()) {
+    if (sinceClose < closeSignal + 1200)
+      return;
+    if (!failure)
+      failure = "unstable_final_weight";
+  } else {
+    actual = max(0.f, end - initial);
+    if (!failure && abs(actual - target) > cfg.food.tolerance)
+      failure = "outside_tolerance";
   }
+  releaseServo();
+  reply(commandId, failure ? "failed" : "done", failure, actual);
+  commandId = 0;
+  mode = failure ? ERROR : IDLE;
+  if (failure)
+    armed = false;
 }
 
 void scanTags() {
@@ -362,7 +378,7 @@ void dispatch(JsonObjectConst order, bool local) {
   const bool absoluteGatePosition = type == "gate_position";
   if (type == "gate_jog" || absoluteGatePosition) {
     const float position = absoluteGatePosition ? value : jogPosition + value;
-    const bool allowed = absoluteGatePosition ? (value == 30 || value == GATE_CENTER_ANGLE || value == 150)
+    const bool allowed = absoluteGatePosition ? (value == FOOD_CLOSED_ANGLE || value == GATE_CENTER_ANGLE || value == FOOD_OPEN_ANGLE)
                                               : (abs(value) <= 5 && value != 0);
     if (local || !armed || jogPosition < 0 || !p["value"].is<int>() ||
         !allowed || !between(position, 0, 180)) {
@@ -382,39 +398,42 @@ void dispatch(JsonObjectConst order, bool local) {
     reply(id, "running");
     return;
   }
-  if (type == "serve_food") {
+  const bool timedServing = type == "serve_timed_food";
+  if (timedServing || type == "serve_food") {
     if (tagNearPlate()) {
       reply(id, "rejected", "pet_near_plate");
       return;
     }
     const auto &servo = cfg.food;
-    if (local || !readyToServe()) {
+    if (local || !(timedServing ? servingEnabled() : readyToServe())) {
       reply(id, "rejected", "actuator_not_ready");
       return;
     }
-    float g = grams();
-    if (!isfinite(g) || !stableWeight()) {
+    const float g = stableWeight() ? grams() : NAN;
+    if (!timedServing && !isfinite(g)) {
       reply(id, "rejected", "sensor_interlock");
       return;
     }
-    if (!between(value, 1, servo.maximum) || g + value + servo.tolerance > 5000 ||
-        value <= servo.tolerance) {
+    if (!timedServing && (!between(value, 1, servo.maximum) || g + value + servo.tolerance > 5000 ||
+                          value <= servo.tolerance)) {
       reply(id, "rejected", "amount_out_of_range");
       return;
     }
-    if (!angle(FOOD, servo.opened)) {
+    const int opened = timedServing && !validFood(servo) ? FOOD_OPEN_ANGLE : servo.opened;
+    if (!angle(FOOD, opened)) {
       servingStopped = true;
       reply(id, "failed", "servo_output");
       return;
     }
     commandId = id;
     motionEpoch++;
+    timedFood = timedServing;
     initial = g;
-    target = value;
+    target = timedServing ? 0 : value;
     progress = 0;
     fine = false;
     lastProgress = millis();
-    deadline = lastProgress + servo.limit - servo.travel;
+    deadline = lastProgress + (timedServing ? FOOD_OPEN_MS : servo.limit - servo.travel);
     mode = SERVING_FOOD;
     reply(id, "running");
     return;
@@ -511,6 +530,7 @@ void snapshot() {
   }
   doc["servo_calibrated"] = validFood(cfg.food);
   doc["food_ready"] = readyToServe();
+  doc["timed_food_ready"] = servingEnabled();
   doc["gate_position_supported"] = true;
   doc["gate_angle"] = nullptr;
   if (jogPosition >= 0)
@@ -524,7 +544,7 @@ void snapshot() {
                                        : "idle";
   doc["habilitado"] = armed;
   doc["progreso"] = nullptr;
-  if (mode == SERVING_FOOD)
+  if (mode == SERVING_FOOD && !timedFood)
     doc["progreso"] = constrain(progress * 100 / target, 0.f, 100.f);
   outputPacket(doc, telemetry, true);
 }

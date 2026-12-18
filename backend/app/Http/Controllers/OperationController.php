@@ -47,6 +47,7 @@ class OperationController
             'weight'=>['value'=>'required|numeric|between:1,5000'],
             'thresholds'=>['value'=>'required|numeric|between:0,100','low'=>'required|numeric|between:1,99'],
             'serve_food'=>['portion'=>'required|in:small,medium,full'],
+            'serve_timed_food'=>[],
             'food_servo'=>$this->servoRules() + ['no_flow'=>'required|integer|between:500,30000',
                 'tolerance'=>'required|numeric|between:0,5000','fine_at'=>'required|numeric|between:0,5000',
                 'fine'=>'required|integer|between:-1,180'],
@@ -85,6 +86,11 @@ class OperationController
                 abort_unless(is_int($amount) && $amount>0,422,'Configura los gramos de esa porción.');
                 $params['value']=$amount;
                 $payload=['value'=>$amount];
+            }
+            if ($type==='serve_timed_food') {
+                abort_unless(array_key_exists('timed_food_ready',$sensors),409,'Actualiza el firmware para servir con un solo botón.');
+                abort_unless($sensors['timed_food_ready']===true,409,'Termina el ajuste de la compuerta antes de servir.');
+                abort_if(!empty($locked->feeding_state['visit']),409,'Hay una visita al plato en curso.');
             }
             if ($type==='gate_jog' || $type==='gate_position') {
                 if ($type==='gate_position')

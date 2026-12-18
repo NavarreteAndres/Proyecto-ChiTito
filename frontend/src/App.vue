@@ -17,9 +17,8 @@ const menu = {
   overview:'Vista general',pets:'Mascotas',dispense:'Servir croquetas',
   feeding:'Historial de alimentación',settings:'Configuración y calibración',history:'Historial de sensores'
 }
-const portions={small:'Porción pequeña',medium:'Media porción',full:'Porción completa'}
 const operationError=ref(''), summary=ref(null), operations=ref([])
-const selectedPet=ref(null), chosen=ref('small'), portionEdit=ref({}), serving=ref(false), dispenseId=ref(null)
+const selectedPet=ref(null), serving=ref(false), dispenseId=ref(null)
 const servingResult=computed(()=>operations.value.find(row=>row.id===dispenseId.value))
 const online=computed(()=>state.value==='online')
 const gateBlock=computed(()=>{
@@ -27,11 +26,8 @@ const gateBlock=computed(()=>{
   if (!online.value) return 'Dispensador desconectado.'
   if (sensors?.modo === 'error') return 'El dispensador se detuvo por un error.'
   if (sensors?.modo !== 'idle') return 'Dispensador ocupado.'
-  if (!sensors?.servo_calibrated) return 'Guarda las posiciones de apertura y cierre de la compuerta.'
-  if (sensors.estados?.gramos === 'pending') return 'Calibra la báscula para servir porciones en gramos.'
-  if (sensors.estados?.gramos !== 'ok') return 'Báscula no disponible.'
-  if (!sensors.estable) return 'Espera a que el peso del plato se estabilice.'
-  if ((sensors.food_ready ?? sensors.habilitado) !== true) return 'Servicio de croquetas deshabilitado.'
+  if (typeof sensors.timed_food_ready !== 'boolean') return 'Actualiza el firmware para servir con un solo botón.'
+  if (!sensors.timed_food_ready) return sensors.habilitado ? 'Termina el ajuste con BOOT antes de servir.' : 'Servicio de croquetas deshabilitado.'
   return ''
 })
 const gateReady=computed(()=>!gateBlock.value)
@@ -41,7 +37,6 @@ async function refreshControls() {
   try {
     const [data,ops]=await Promise.all([api('pets/overview'),api('operations')])
     if (disposed) return
-    if (!summary.value) portionEdit.value={...(data.portions || {})}
     summary.value=data;operations.value=ops
   } catch {}
 }
@@ -51,18 +46,11 @@ async function send(type,params) {
   return result
 }
 async function dispense() {
-  if(!gateReady.value || !summary.value?.portions?.[chosen.value] || serving.value || pendingOperation.value) return
+  if(!gateReady.value || serving.value || pendingOperation.value) return
   serving.value=true;operationError.value=''
-  try{dispenseId.value=(await send('serve_food',{portion:chosen.value})).id}
+  try{dispenseId.value=(await send('serve_timed_food',{})).id}
   catch(e){operationError.value=e.message}
   finally{serving.value=false}
-}
-async function savePortions(){
-  try{
-    operationError.value=''
-    const values=await api('pets/portions','PUT',portionEdit.value)
-    summary.value={...summary.value,portions:values}
-  }catch(e){operationError.value=e.message}
 }
 function petHistory(id){selectedPet.value=id;tab.value='feeding'}
 function navigate(key){if(key==='feeding')selectedPet.value=null;tab.value=key;operationError.value=''}
@@ -157,27 +145,9 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
           <FeedingHistory v-if="tab==='feeding'" :initial-pet="selectedPet" />
           <Controls v-if="tab==='settings'" :online="online" :status="latest?.sensores" :send="send"
             :operations="operations" />
-          <article v-if="tab==='settings'" class="metric-card controls-card">
-            <h2>Tamaños de porción</h2>
-            <form class="custom-range" @submit.prevent="savePortions">
-              <label v-for="(text,key) in portions" :key="key">{{ text }} (g)
-                <input v-model.number="portionEdit[key]" type="number" min="1" max="5000" required>
-              </label>
-              <button class="primary">Guardar porciones</button>
-            </form>
-          </article>
           <article v-if="tab==='dispense'" class="metric-card controls-card">
-            <h2>Porción adicional</h2>
-            <fieldset class="portion-list">
-              <legend>Tamaño</legend>
-              <label v-for="(text,key) in portions" :key="key">
-                <input v-model="chosen" type="radio" :value="key" name="portion">
-                {{ text }} · {{ summary?.portions?.[key] ? summary.portions[key]+' g' : 'Sin configurar' }}
-              </label>
-            </fieldset>
             <p v-if="gateBlock">{{ gateBlock }}</p>
-            <button class="primary" :disabled="!gateReady || !summary?.portions?.[chosen] || serving || pendingOperation" @click="dispense">Servir croquetas</button>
-            <progress v-if="latest?.sensores?.modo==='food'" :value="latest.sensores.progreso" max="100" aria-label="Dispensado"></progress>
+            <button class="primary" :disabled="!gateReady || serving || pendingOperation" @click="dispense">Servir croquetas</button>
             <p v-if="dispenseId" role="status">{{ servingResult ? operationLabel(servingResult) : 'Esperando confirmación' }}<template v-if="servingResult?.amount!=null"> · {{ format(servingResult.amount) }} g servidos</template></p>
           </article>
         <p v-if="operationError" class="notice warning" role="alert">{{ operationError }}</p>

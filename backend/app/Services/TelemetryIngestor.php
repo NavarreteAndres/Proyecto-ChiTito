@@ -136,6 +136,8 @@ class TelemetryIngestor
             throw new InvalidArgumentException('Invalid serving readiness');
         if (array_key_exists('gate_position_supported',$data) && !is_bool($data['gate_position_supported']))
             throw new InvalidArgumentException('Invalid gate position flag');
+        if (array_key_exists('timed_food_ready',$data) && !is_bool($data['timed_food_ready']))
+            throw new InvalidArgumentException('Invalid timed serving readiness');
         $tags=$data['tags']??null;
         if (!is_array($tags) || !array_is_list($tags) || count($tags)>4 ||
             !in_array($data['modo']??null,['idle','food','closing_food','calibrating','error'],true) ||
@@ -147,7 +149,7 @@ class TelemetryIngestor
         return ['gramos'=>$data['gramos']??null,'sensores'=>[
             'estados'=>array_intersect_key($states,['gramos'=>true,'nivel_pct'=>true]),
         ]+array_intersect_key($data,array_flip(['session','estable','bajo_pct','modo','habilitado','progreso',
-            'rfid_ready','rfid_busy','servo_calibrated','gate_angle','food_ready','gate_position_supported']))];
+            'rfid_ready','rfid_busy','servo_calibrated','gate_angle','food_ready','gate_position_supported','timed_food_ready']))];
     }
 
     private function feed(Device $device, array $data): bool

@@ -18,7 +18,7 @@ const menu = {
   feeding:'Historial de alimentación',settings:'Configuración y calibración',history:'Historial de sensores'
 }
 const portions={small:'Porción pequeña',medium:'Media porción',full:'Porción completa'}
-const token=ref(''), entered=ref(''), privateError=ref(''), summary=ref(null), operations=ref([])
+const token=ref(''), privateError=ref(''), summary=ref(null), operations=ref([])
 const selectedPet=ref(null), chosen=ref('small'), portionEdit=ref({}), serving=ref(false), dispenseId=ref(null)
 const servingResult=computed(()=>operations.value.find(row=>row.id===dispenseId.value))
 const online=computed(()=>state.value==='online')
@@ -34,17 +34,44 @@ async function refreshPrivate() {
   if (token.value!==credential || disposed) return
   summary.value=data;operations.value=ops
 }
-async function unlock() {
-  privateError.value=''
+const accessKey = 'chitito:private-access'
+async function restoreAccess() {
+  const current = new URL(window.location.href)
+  const fragment = new URLSearchParams(current.hash.slice(1))
+  const supplied = fragment.get('acceso')
+  if (supplied !== null) {
+    fragment.delete('acceso')
+    current.hash = fragment.toString()
+    window.history.replaceState(null, '', current)
+  }
+  let credential = supplied
+  if (supplied === null) {
+    try { credential = sessionStorage.getItem(accessKey) } catch {}
+  }
+  if (!credential) return
   try {
-    const data=await control('pets/overview',entered.value)
-    token.value=entered.value;entered.value=''
+    const data = await control('pets/overview',credential)
+    if (disposed) return
+    token.value=credential
     summary.value=data
     portionEdit.value={...(data.portions || {})}
-    await refreshPrivate()
-  } catch(e) { privateError.value=e.message }
+    try { sessionStorage.setItem(accessKey,credential) } catch {}
+    refreshPrivate().catch(()=>{})
+  } catch {
+    lock()
+    privateError.value='El acceso privado no está disponible. Vuelve a abrir tu enlace.'
+  }
 }
-function lock(){token.value='';summary.value=null;operations.value=[];privateError.value='';dispenseId.value=null;selectedPet.value=null;portionEdit.value={}}
+function lock(){
+  try { sessionStorage.removeItem(accessKey) } catch {}
+  token.value=''
+  summary.value=null
+  operations.value=[]
+  privateError.value=''
+  dispenseId.value=null
+  selectedPet.value=null
+  portionEdit.value={}
+}
 async function send(type,params) {
   const result=await control('operations',token.value,'POST',{type,params})
   refreshPrivate().catch(()=>{})
@@ -116,7 +143,7 @@ async function refresh() {
   } catch (e) { apiError.value = 'Sin conexión con la API. Se conservan las últimas lecturas.' }
 }
 async function loop() { await refresh(); if (!disposed) timer = setTimeout(loop, 3000) }
-onMounted(() => { loop(); loadRange() })
+onMounted(() => { loop(); loadRange(); restoreAccess() })
 onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
 </script>
 <template>
@@ -152,10 +179,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
       </div>
       </template>
       <section v-if="!['overview','history'].includes(tab)" class="operator-panel">
-        <form v-if="!token" class="custom-range" @submit.prevent="unlock">
-          <label>Credencial de operador <input v-model.trim="entered" type="password" required autocomplete="off"></label>
-          <button class="primary">Acceder</button>
-        </form>
+        <p v-if="!token" class="notice">Controles disponibles desde tu enlace privado.</p>
         <template v-else>
           <p><button class="secondary" @click="lock">Cerrar acceso</button></p>
           <PetsView v-if="tab==='pets'" :token="token" :online="online" :status="latest?.sensores"

@@ -18,8 +18,30 @@ class PetsController
             ->first(['pets.nombre','identified_at']);
         $latest=DB::table('feeding_sessions')->where('device_id',$id)->latest('id')
             ->first(['pet_name','consumed_grams','ended_at','identification']);
+        $now=CarbonImmutable::now('UTC');
+        $from=$now->subHours(24);
+        $consumption=DB::table('pets')->leftJoin('feeding_sessions',function ($join) use ($from,$now) {
+            $join->on('feeding_sessions.pet_id','=','pets.id')
+                ->on('feeding_sessions.device_id','=','pets.device_id')
+                ->where('feeding_sessions.identification','identified')
+                ->whereBetween('feeding_sessions.ended_at',[$from,$now]);
+        })->where('pets.device_id',$id)->whereNull('pets.deleted_at')
+            ->select('pets.id','pets.nombre')
+            ->selectRaw('COALESCE(SUM(feeding_sessions.consumed_grams), 0) as grams')
+            ->groupBy('pets.id','pets.nombre')->orderBy('pets.nombre')->orderBy('pets.id')->get();
+        $feedingPet=null;
+        $feedingState=$device->feeding_state??[];
+        $lastSeen=$feedingState['last_seen']??null;
+        if (is_int($lastSeen) && $device->connectionState()==='online') {
+            $age=$now->timestamp-$lastSeen;
+            $pet=$consumption->firstWhere('id',$feedingState['last_pet']??null);
+            if ($pet && $age>=0 && $age<10) {
+                $feedingPet=['nombre'=>$pet->nombre,'seconds_remaining'=>10-$age];
+            }
+        }
         return response()->json([
-            'pets'=>DB::table('pets')->where('device_id',$id)->whereNull('deleted_at')->count(),
+            'pets'=>$consumption->count(),'consumption_24h'=>$consumption,
+            'feeding_pet'=>$feedingPet,
             'identified'=>$identified,'latest'=>$latest,'portions'=>$device->food_portions,
             'rfid_seconds'=>max(5,min(120,config('chitito.rfid_enrollment_seconds'))),
         ])->header('Cache-Control','no-store');

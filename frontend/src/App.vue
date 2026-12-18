@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { api, operationLabel, localDate } from './api'
+import { api, operationLabel } from './api'
 import Controls from './Controls.vue'
 import PetsView from './PetsView.vue'
 import FeedingHistory from './FeedingHistory.vue'
@@ -8,7 +8,7 @@ import SensorChart from './SensorChart.vue'
 const apiError = ref('')
 const device = ref(null), points = ref([]), history = ref({ data: [], current_page: 1, last_page: 1, total: 0 })
 const range = ref('1'), customFrom = ref(''), customTo = ref(''), tab = ref('overview'), rangeError = ref(''), queryBusy = ref(false), chartMeta = ref(null)
-let timer, tick = 0, generation = 0, disposed = false
+let timer, feedingPetTimer, tick = 0, generation = 0, disposed = false
 const metrics = [
   {field:'gramos',label:'Alimento en el plato',unit:'kg',color:'#526b42'},
   {field:'nivel_pct',chart:'nivel_calibrado',label:'Alimento disponible',unit:'%',color:'#8d7b3d'}
@@ -39,6 +39,10 @@ async function refreshControls() {
     const [data,ops]=await Promise.all([api('pets/overview'),api('operations')])
     if (disposed) return
     summary.value=data;operations.value=ops
+    clearTimeout(feedingPetTimer)
+    if (data.feeding_pet) {
+      feedingPetTimer=setTimeout(()=>{ summary.value.feeding_pet=null },data.feeding_pet.seconds_remaining*1000)
+    }
   } catch {}
 }
 async function send(type,params) {
@@ -123,7 +127,7 @@ async function refresh() {
 }
 async function loop() { await Promise.all([refresh(), refreshControls()]); if (!disposed) timer = setTimeout(loop, 3000) }
 onMounted(() => { loop(); loadRange() })
-onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
+onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(feedingPetTimer); generation++ })
 </script>
 <template>
   <div class="app-layout">
@@ -150,9 +154,17 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article></section>
       <section class="dispense-grid" aria-label="Actividad de las mascotas">
-        <article class="metric-card controls-card"><h3>Última mascota identificada</h3>
-          <p>{{ summary ? summary.identified?.nombre || 'Sin identificaciones' : 'Sin información' }}</p>
-          <p v-if="summary?.identified">{{ localDate(summary.identified.identified_at) }}</p>
+        <article class="metric-card controls-card">
+          <div><h3>Mis mascotas</h3><p class="pet-consumption-caption">Consumo estimado en las últimas 24 horas</p></div>
+          <ul v-if="summary?.consumption_24h?.length" class="pet-consumption-list">
+            <li v-for="pet in summary.consumption_24h" :key="pet.id">
+              <span>{{ pet.nombre }}</span><strong>{{ formatGrams.format(pet.grams) }} g</strong>
+            </li>
+          </ul>
+          <p v-else>{{ summary?.consumption_24h ? 'Sin mascotas registradas.' : 'Sin información' }}</p>
+        </article>
+        <article class="metric-card controls-card"><h3>Mascota alimentándose</h3>
+          <p class="feeding-pet" aria-live="polite">{{ summary?.feeding_pet?.nombre || 'Sin detección reciente' }}</p>
         </article>
         <article class="metric-card controls-card"><h3>Último consumo estimado</h3>
           <p v-if="summary?.latest">{{ summary.latest.pet_name || 'Sin atribución' }} · {{ formatGrams.format(summary.latest.consumed_grams) }} g</p>

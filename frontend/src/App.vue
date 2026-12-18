@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { api, operationLabel, localDate } from './api'
 import Controls from './Controls.vue'
 import PetsView from './PetsView.vue'
@@ -71,6 +71,18 @@ const charts = computed(() => metrics.filter(m => m.unit && points.value.some(p 
 const latest = computed(() => device.value?.latest)
 const stateLabels = { online: 'Conectado', offline: 'Desconectado', stale: 'Sin datos recientes', unknown: 'Sin información' }
 const state = computed(() => apiError.value ? (latest.value ? 'stale' : 'unknown') : (device.value?.connection_state || 'unknown'))
+const countsPerEstimatedGram = 1_000
+const estimatedZero = ref(null)
+const uncalibratedSignal = computed(() => {
+  const measurement = latest.value
+  return online.value && measurement?.sensores?.estados?.gramos === 'pending' && Number.isFinite(measurement.peso_raw)
+    ? measurement.peso_raw : null
+})
+watch([uncalibratedSignal, () => latest.value?.sensores?.session], ([raw, session], previous) => {
+  if (raw === null || estimatedZero.value === null || session !== previous?.[1]) estimatedZero.value = raw
+}, { immediate: true })
+const estimatedGrams = computed(() => uncalibratedSignal.value === null || estimatedZero.value === null
+  ? null : Math.round(Math.abs(uncalibratedSignal.value - estimatedZero.value) / countsPerEstimatedGram))
 const consumerHealthy = computed(() => !apiError.value && device.value?.consumer?.connected && Date.now() - Date.parse(device.value.consumer.heartbeat_at) < 30000)
 const receiving = computed(() => consumerHealthy.value && state.value === 'online')
 const format = v => v === null || v === undefined ? '—' : Number(v).toLocaleString('es-MX', { maximumFractionDigits: 2 })
@@ -119,10 +131,15 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
       <template v-if="tab === 'overview'">
       <section class="metric-grid"><article v-for="metric in metrics" :key="metric.field" class="metric-card">
         <div class="metric-label">{{ metric.label }}</div>
-        <div :class="latest?.sensores?.estados?.[metric.field] === 'ok' ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok'">{{ metric.unit }}</small></div>
+        <template v-if="metric.field === 'gramos' && estimatedGrams !== null">
+          <div class="metric-value">≈ {{ format(estimatedGrams) }}<small>g</small></div>
+          <p>Estimación sin calibrar. Vacía el plato para ponerla a cero.</p>
+        </template>
+        <div v-else :class="latest?.sensores?.estados?.[metric.field] === 'ok' ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok'">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
         <p v-if="metric.field === 'gramos' && latest?.sensores?.estados?.gramos !== 'ok'">
-          <button class="secondary" @click="navigate('settings')">Ver lectura de la báscula</button>
+          <button v-if="estimatedGrams !== null" class="secondary" @click="estimatedZero = uncalibratedSignal">Calibrar báscula</button>
+          <button v-else class="secondary" @click="navigate('settings')">Ver lectura de la báscula</button>
         </p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
       </article></section>

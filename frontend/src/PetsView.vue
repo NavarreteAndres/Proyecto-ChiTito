@@ -11,6 +11,7 @@ watch(()=>enrollment.value?.state,state=>{
   if(state==='running'){clock.value=Date.now();until.value=clock.value+props.seconds*1000}
 })
 const detected=computed(()=>enrollment.value?.state==='done' && enrollment.value.tag_detected)
+const alreadyLinked=computed(()=>detected.value && enrollment.value.tag_linked)
 let timer
 async function fetchPets(){pets.value=await api('pets')}
 async function start(pet=null){
@@ -24,7 +25,7 @@ async function start(pet=null){
 }
 function register(pet=null){dialog.value.showModal();start(pet)}
 async function save() {
-  if(!detected.value || busy.value) return
+  if(!detected.value || alreadyLinked.value || busy.value) return
   busy.value=true;error.value=''
   try {
     await api('pets','POST',{operation_id:enrollmentId.value,...(target.value?{pet_id:target.value.id}:{nombre:name.value})})
@@ -75,18 +76,20 @@ onBeforeUnmount(()=>clearInterval(timer))
     </div>
     <dialog ref="dialog" class="pet-dialog">
       <h2>{{ target ? 'Vincular llavero' : 'Registrar mascota' }}</h2>
-      <p v-if="detected" role="status">Llavero detectado.</p>
+      <p v-if="alreadyLinked" role="status">Este llavero ya está vinculado a una mascota. Retíralo y acerca otro.</p>
+      <p v-else-if="detected" role="status">Llavero detectado.</p>
       <p v-else-if="remaining && !['failed','rejected','uncertain'].includes(enrollment?.state)" role="status">
         Acerca el llavero RFID al lector de ChiTito. <span v-if="enrollment?.state==='running'">{{ remaining }} s</span>
       </p>
       <p v-else role="status">{{ enrollment ? operationLabel(enrollment) : 'Sin lectura de llavero' }}</p>
       <p v-if="error" role="alert">{{ error }}</p>
-      <form v-if="detected" class="controls-card compact-form" @submit.prevent="save">
+      <form v-if="detected && !alreadyLinked" class="controls-card compact-form" @submit.prevent="save">
         <label v-if="!target">Nombre de la mascota <input v-model.trim="name" maxlength="80" required></label>
         <button class="primary" :disabled="busy">{{ target ? 'Vincular llavero' : 'Guardar mascota' }}</button>
       </form>
       <div class="range-picker">
-        <button v-if="!detected && (!remaining || ['failed','rejected','uncertain'].includes(enrollment?.state))" class="secondary" :disabled="busy" @click="start(target)">Reintentar</button>
+        <button v-if="alreadyLinked || (!detected && (!remaining || ['failed','rejected','uncertain'].includes(enrollment?.state)))"
+          class="secondary" :disabled="busy" @click="start(target)">{{ alreadyLinked ? 'Leer otro llavero' : 'Reintentar' }}</button>
         <button class="secondary" @click="dialog.close()">Cerrar</button>
       </div>
     </dialog>

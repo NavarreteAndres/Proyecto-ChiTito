@@ -11,10 +11,14 @@ class OperationController
 {
     public function index()
     {
-        $rows = DB::table('operations')->where('device_id', Device::current()->id)->latest('id')->limit(20)
-            ->get(['id','type','state','error','amount','created_at','rfid_uid'])->map(function ($row) {
+        $rows = DB::table('operations as operation')
+            ->leftJoin('pet_tags as tag','tag.uid','=','operation.rfid_uid')
+            ->where('operation.device_id',Device::current()->id)->latest('operation.id')->limit(20)
+            ->get(['operation.id','operation.type','operation.state','operation.error','operation.amount',
+                'operation.created_at','operation.rfid_uid','tag.id as linked_tag_id'])->map(function ($row) {
                 $row->tag_detected = (bool)$row->rfid_uid;
-                unset($row->rfid_uid);
+                $row->tag_linked = $row->linked_tag_id !== null;
+                unset($row->rfid_uid,$row->linked_tag_id);
                 return $row;
             });
         return response()->json($rows)->header('Cache-Control', 'no-store');

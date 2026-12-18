@@ -11,14 +11,18 @@ export async function api(path) {
 export async function control(path, token, method = 'GET', body) {
   const response = await fetch('/api/' + path, {
     method,
-    headers: { Accept: 'application/json', Authorization: 'Bearer ' + token,
+    headers: { Accept: 'application/json', ...(token ? {Authorization:'Bearer '+token} : {}),
       ...(body === undefined ? {} : {'Content-Type':'application/json'}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(10000)
   })
   if (response.status === 204) return null
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(Object.values(data.errors || {}).flat()[0] || data.message || 'La solicitud no pudo completarse.')
+  if (!response.ok) {
+    const error = new Error(Object.values(data.errors || {}).flat()[0] || data.message || 'La solicitud no pudo completarse.')
+    error.status = response.status
+    throw error
+  }
   return data
 }
 export const operationStates = {

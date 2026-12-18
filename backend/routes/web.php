@@ -24,3 +24,5 @@ Route::prefix('api/pets')->middleware('throttle:40,1,pets:')->group(function () 
     Route::delete('/{id}/tags/{tag}',[$controller,'unlink'])->whereNumber(['id','tag']);
     Route::delete('/{id}',[$controller,'remove'])->whereNumber('id');
 });
+Route::post('/api/browser-access', [\App\Services\OperatorAccess::class, 'start'])->middleware('throttle:6,1,browser-access:');
+Route::delete('/api/browser-access', [\App\Services\OperatorAccess::class, 'end'])->middleware('throttle:6,1,browser-access:');

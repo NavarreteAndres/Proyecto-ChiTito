@@ -17,7 +17,7 @@ const action=ref('weight'), values=ref({}), servo=ref({fine_at:0,fine:-1}), erro
 const result=computed(()=>props.operations.find(op=>op.id===lastId.value))
 const blocked=computed(()=>props.readOnly || !props.online || busy.value || props.status?.modo!=='idle')
 const gateBlock=computed(()=>{
-  if(props.readOnly) return 'Abre tu acceso privado para hacer la prueba.'
+  if(props.readOnly) return 'Este navegador aún no puede mover la compuerta.'
   if(!props.online) return 'ESP32 desconectado.'
   if(props.status?.modo!=='idle') return 'Dispensador ocupado.'
   if(!props.status?.habilitado) return 'Prueba deshabilitada. Habilítala por USB con el engranaje desacoplado.'

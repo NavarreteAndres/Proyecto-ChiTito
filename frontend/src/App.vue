@@ -1,7 +1,9 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { api } from './api'
+import { api, control, operationLabel, localDate } from './api'
 import Controls from './Controls.vue'
+import PetsView from './PetsView.vue'
+import FeedingHistory from './FeedingHistory.vue'
 import SensorChart from './SensorChart.vue'
 const apiError = ref('')
 const device = ref(null), points = ref([]), history = ref({ data: [], current_page: 1, last_page: 1, total: 0 })
@@ -9,37 +11,66 @@ const range = ref('1'), customFrom = ref(''), customTo = ref(''), tab = ref('ove
 let timer, tick = 0, generation = 0, disposed = false
 const metrics = [
   {field:'gramos',label:'Alimento en el plato',unit:'kg',color:'#526b42'},
-  {field:'nivel_pct',chart:'nivel_calibrado',label:'Alimento disponible',unit:'%',color:'#8d7b3d'},
-  {field:'agua',label:'Nivel de agua'},
-  {field:'ppm',label:'Estado del agua (TDS)',unit:'ppm',color:'#3e7168'}
+  {field:'nivel_pct',chart:'nivel_calibrado',label:'Alimento disponible',unit:'%',color:'#8d7b3d'}
 ]
-function waterIndicator(row, field) {
-  const sensors = row?.sensores
-  if (field === 'agua') {
-    if (sensors?.agua === 'enough') return { text:'Nivel suficiente', tone:'good' }
-    if (sensors?.agua === 'low') return { text:'Nivel bajo', tone:'bad' }
-  }
-  if (field !== 'ppm' || !sensors) return null
-  if (sensors.tds_cambio === 'changed' || sensors.tds_estado === 'maintenance')
-    return { text:'Revisar agua', tone:'bad' }
-  if (sensors.tds_cambio === 'checking') return { text:'Verificando cambio' }
-  if (sensors.tds_cambio === 'unavailable') return { text:'Sin comparación disponible' }
-  if (sensors.tds_cambio === 'similar' || sensors.tds_estado === 'normal')
-    return { text:'Agua en buen estado', tone:'good' }
-  return null
+const menu = {
+  overview:'Vista general',pets:'Mascotas',dispense:'Servir croquetas',
+  feeding:'Historial de alimentación',settings:'Configuración y calibración',history:'Historial de sensores'
 }
-const waterCards = computed(() => ({
-  agua:waterIndicator(latest.value,'agua'),
-  ppm:waterIndicator(latest.value,'ppm')
-}))
+const portions={small:'Porción pequeña',medium:'Media porción',full:'Porción completa'}
+const token=ref(''), entered=ref(''), privateError=ref(''), summary=ref(null), operations=ref([])
+const selectedPet=ref(null), chosen=ref('small'), portionEdit=ref({}), serving=ref(false), dispenseId=ref(null)
+const servingResult=computed(()=>operations.value.find(row=>row.id===dispenseId.value))
+const online=computed(()=>state.value==='online')
+const gateReady=computed(()=>online.value && latest.value?.sensores?.habilitado===true &&
+  latest.value?.sensores?.servo_calibrated===true && latest.value?.sensores?.modo==='idle' &&
+  latest.value?.sensores?.estable===true && latest.value?.sensores?.estados?.gramos==='ok')
+const pendingOperation=computed(()=>operations.value.some(row=>
+  ['sent','running','uncertain'].includes(row.state) && Date.now()-Date.parse(row.created_at.replace(' ','T')+'Z')<45000))
+async function refreshPrivate() {
+  if(!token.value) return
+  const credential=token.value
+  const [data,ops]=await Promise.all([control('pets/overview',credential),control('operations',credential)])
+  if (token.value!==credential || disposed) return
+  summary.value=data;operations.value=ops
+}
+async function unlock() {
+  privateError.value=''
+  try {
+    const data=await control('pets/overview',entered.value)
+    token.value=entered.value;entered.value=''
+    summary.value=data
+    portionEdit.value={...(data.portions || {})}
+    await refreshPrivate()
+  } catch(e) { privateError.value=e.message }
+}
+function lock(){token.value='';summary.value=null;operations.value=[];privateError.value='';dispenseId.value=null;selectedPet.value=null;portionEdit.value={}}
+async function send(type,params) {
+  const result=await control('operations',token.value,'POST',{type,params})
+  refreshPrivate().catch(()=>{})
+  return result
+}
+async function dispense() {
+  if(!gateReady.value || !summary.value?.portions?.[chosen.value] || serving.value || pendingOperation.value) return
+  serving.value=true;privateError.value=''
+  try{dispenseId.value=(await send('serve_food',{portion:chosen.value})).id}
+  catch(e){privateError.value=e.message}
+  finally{serving.value=false}
+}
+async function savePortions(){
+  try{
+    privateError.value=''
+    const values=await control('pets/portions',token.value,'PUT',portionEdit.value)
+    summary.value={...summary.value,portions:values}
+  }catch(e){privateError.value=e.message}
+}
+function petHistory(id){selectedPet.value=id;tab.value='feeding'}
+function navigate(key){if(key==='feeding')selectedPet.value=null;tab.value=key;privateError.value=''}
 function reading(row, field) {
   if (!row) return 'Sin información'
-  if (field === 'agua') return waterIndicator(row,field)?.text || 'Sin información'
-  if (!row.sensores) return ['gramos','nivel_pct'].includes(field) ? 'Sensor desconectado' : 'Sin información'
-  const status = row.sensores.estados?.[field]
-  if (field === 'ppm' && status !== 'ok' && waterIndicator(row,field))
-    return waterIndicator(row,field).text
-  if (status !== 'ok') return {pending:'Sensor desconectado',unavailable:'Sensor no disponible'}[status] || 'Sin información'
+  const status=row.sensores?.estados?.[field]
+  if (!row.sensores || status==='pending') return 'Calibración pendiente'
+  if (status !== 'ok') return status==='unavailable'?'Sensor no disponible':'Sin información'
   return field === 'gramos' ? (row.gramos/1000).toFixed(3) : format(row[field])
 }
 function detail(row, field) {
@@ -80,6 +111,7 @@ async function refresh() {
     const r = await api('device')
     if (disposed) return
     device.value = r.data; apiError.value = ''
+    if (token.value) refreshPrivate().catch(()=>{})
     if (++tick % 5 === 0 && !queryBusy.value) await loadRange(history.value.current_page)
   } catch (e) { apiError.value = 'Sin conexión con la API. Se conservan las últimas lecturas.' }
 }
@@ -89,47 +121,79 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
 </script>
 <template>
   <div class="app-layout">
-    <aside class="sidebar"><div class="brand"><span class="brand-mark">ct</span><span>ChiTito<small>SMART DISPENSER</small></span></div><div class="nav-caption">MI DISPENSADOR</div><nav aria-label="Navegación"><button :class="{ active: tab === 'overview' }" @click="tab = 'overview'">◫ <span>Vista general</span></button><button :class="{ active: tab === 'history' }" @click="tab = 'history'">≡ <span>Historial de lecturas</span></button></nav></aside>
+    <aside class="sidebar"><div class="brand"><span class="brand-mark">ct</span><span>ChiTito<small>SMART DISPENSER</small></span></div><div class="nav-caption">MI DISPENSADOR</div><nav aria-label="Navegación">
+      <button v-for="(label,key) in menu" :key="key" :class="{active:tab===key}" @click="navigate(key)">{{ label }}</button>
+    </nav></aside>
     <div class="main-area">
-      <main class="content"><div class="page-heading"><div><span class="eyebrow">CHITITO</span><h1>{{ tab === 'overview' ? 'Tu dispensador, al día.' : 'Historial de lecturas' }}</h1><p>{{ tab === 'overview' ? 'Alimento y agua de tu mascota.' : 'Explora las mediciones almacenadas de tu dispensador.' }}</p></div><span class="poll-indicator"><i :class="{ live: receiving }"></i>{{ receiving ? 'Recepción activa' : consumerHealthy ? 'Esperando mediciones' : 'Recepción sin confirmar' }}</span></div>
+      <main class="content"><div class="page-heading"><div><span class="eyebrow">CHITITO</span><h1>{{ menu[tab] }}</h1></div><span class="poll-indicator"><i :class="{ live: receiving }"></i>{{ receiving ? 'Recepción activa' : consumerHealthy ? 'Esperando mediciones' : 'Recepción sin confirmar' }}</span></div>
       <p v-if="apiError" class="notice warning" role="alert">{{ apiError }}</p>
       <section class="connection-strip"><div><span class="status-dot" :class="state"></span><strong>{{ stateLabels[state] }}</strong><span class="device-name">Dispensador</span></div><div><small>ÚLTIMA ACTUALIZACIÓN</small><span>{{ date(device?.last_seen_at) }}</span></div></section>
       <p v-if="state !== 'online' && latest" class="notice">Estas son las últimas mediciones recibidas; ya no se consideran actuales.</p><p v-if="!latest" class="notice">Todavía no hay lecturas. Los valores aparecerán cuando el dispensador envíe mediciones.</p>
-      <template v-if="tab === 'overview'"><section class="metric-grid"><article v-for="metric in metrics" :key="metric.field" class="metric-card">
+      <template v-if="tab === 'overview'">
+      <section class="metric-grid"><article v-for="metric in metrics" :key="metric.field" class="metric-card">
         <div class="metric-label">{{ metric.label }}</div>
-        <div v-if="waterCards[metric.field]" class="water-indicator" :class="state === 'online' && waterCards[metric.field].tone">
-          <span v-if="state === 'online' && waterCards[metric.field].tone" class="water-mark" aria-hidden="true">{{ waterCards[metric.field].tone === 'good' ? '✓' : '✕' }}</span>
-          <span>{{ waterCards[metric.field].text }}</span>
-        </div>
-        <p v-if="waterCards[metric.field] && metric.field === 'ppm' && latest?.sensores?.estados?.ppm === 'ok'" class="water-value">{{ format(latest.ppm) }} ppm</p>
-        <div v-if="!waterCards[metric.field]" :class="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok' && metric.unit">{{ metric.unit }}</small></div>
+        <div :class="latest?.sensores?.estados?.[metric.field] === 'ok' ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok'">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
         <div v-if="metric.unit === '%' && latest?.sensores?.estados?.[metric.field] === 'ok'" class="level-track" role="meter" :aria-label="metric.label" :aria-valuenow="latest[metric.field]" aria-valuemin="0" aria-valuemax="100"><span :style="{width:latest[metric.field]+'%'}"></span></div>
-      </article>
+      </article></section>
+      <section class="dispense-grid" aria-label="Actividad de las mascotas">
+        <article class="metric-card controls-card"><h3>Última mascota identificada</h3>
+          <p>{{ token ? summary?.identified?.nombre || 'Sin identificaciones' : 'Disponible con acceso de operador' }}</p>
+          <p v-if="summary?.identified">{{ localDate(summary.identified.identified_at) }}</p>
+        </article>
+        <article class="metric-card controls-card"><h3>Último consumo estimado</h3>
+          <p v-if="summary?.latest">{{ summary.latest.pet_name || 'Sin atribución' }} · {{ format(summary.latest.consumed_grams) }} g</p>
+          <p v-else>{{ token ? 'Sin registros' : 'Disponible con acceso de operador' }}</p>
+        </article>
       </section>
-      <section aria-label="Dispensado">
-        <h2>Dispensado</h2>
-        <div class="dispense-grid">
-          <article class="metric-card controls-card">
-            <h3>Croquetas</h3>
-            <p class="water-indicator bad"><span class="water-mark" aria-hidden="true">✕</span>Motor desconectado</p>
-            <label for="food-amount">Cantidad (g)</label>
-            <input id="food-amount" type="number" inputmode="numeric" disabled>
-            <button class="primary" type="button" disabled>Servir croquetas</button>
+      <div class="range-picker overview-actions">
+        <button class="primary" @click="navigate('dispense')">Servir croquetas</button>
+        <button v-if="!token || summary?.pets===0" class="secondary" @click="navigate('pets')">Registrar la primera mascota</button>
+      </div>
+      </template>
+      <section v-if="!['overview','history'].includes(tab)" class="operator-panel">
+        <form v-if="!token" class="custom-range" @submit.prevent="unlock">
+          <label>Credencial de operador <input v-model.trim="entered" type="password" required autocomplete="off"></label>
+          <button class="primary">Acceder</button>
+        </form>
+        <template v-else>
+          <p><button class="secondary" @click="lock">Cerrar acceso</button></p>
+          <PetsView v-if="tab==='pets'" :token="token" :online="online" :status="latest?.sensores"
+            :send="send" :operations="operations" :seconds="summary?.rfid_seconds || 30"
+            @history="petHistory" @changed="refreshPrivate().catch(()=>{})" />
+          <FeedingHistory v-if="tab==='feeding'" :token="token" :initial-pet="selectedPet" />
+          <Controls v-if="tab==='settings'" :online="online" :status="latest?.sensores" :send="send" :operations="operations" />
+          <article v-if="tab==='settings'" class="metric-card controls-card">
+            <h2>Tamaños de porción</h2>
+            <form class="custom-range" @submit.prevent="savePortions">
+              <label v-for="(text,key) in portions" :key="key">{{ text }} (g)
+                <input v-model.number="portionEdit[key]" type="number" min="1" max="5000" required>
+              </label>
+              <button class="primary">Guardar porciones</button>
+            </form>
           </article>
-          <article class="metric-card controls-card">
-            <h3>Agua</h3>
-            <p class="water-indicator bad"><span class="water-mark" aria-hidden="true">✕</span>Motor desconectado</p>
-            <button class="primary" type="button" disabled>Servir agua</button>
+          <article v-if="tab==='dispense'" class="metric-card controls-card">
+            <h2>Porción adicional</h2>
+            <fieldset class="portion-list">
+              <legend>Tamaño</legend>
+              <label v-for="(text,key) in portions" :key="key">
+                <input v-model="chosen" type="radio" :value="key" name="portion">
+                {{ text }} · {{ summary?.portions?.[key] ? summary.portions[key]+' g' : 'Sin configurar' }}
+              </label>
+            </fieldset>
+            <p v-if="!gateReady">Compuerta o báscula sin calibrar, deshabilitada o no disponible.</p>
+            <button class="primary" :disabled="!gateReady || !summary?.portions?.[chosen] || serving || pendingOperation" @click="dispense">Servir croquetas</button>
+            <progress v-if="latest?.sensores?.modo==='food'" :value="latest.sensores.progreso" max="100" aria-label="Dispensado"></progress>
+            <p v-if="dispenseId" role="status">{{ servingResult ? operationLabel(servingResult) : 'Esperando confirmación' }}<template v-if="servingResult?.amount!=null"> · {{ format(servingResult.amount) }} g servidos</template></p>
           </article>
-        </div>
+        </template>
+        <p v-if="privateError" class="notice warning" role="alert">{{ privateError }}</p>
       </section>
-      <Controls :online="state === 'online'" :status="latest?.sensores" /></template>
-      <section class="data-section"><div class="section-heading"><div><h2>{{ tab === 'overview' ? 'La evolución de tus lecturas' : 'Mediciones almacenadas' }}</h2><p>{{ tab === 'overview' ? 'Promedios por intervalo · hora de Tijuana' : 'Lecturas originales · hora de Tijuana' }}</p></div><div class="range-picker"><label class="sr-only" for="range">Rango de fechas</label><select id="range" v-model="range" @change="range !== 'custom' && loadRange()"><option value="1">Última hora</option><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 días</option><option value="custom">Rango personalizado</option></select><button class="secondary" @click="loadRange()" :disabled="queryBusy">{{ queryBusy ? 'Consultando…' : 'Actualizar' }}</button></div></div>
+      <section v-if="['overview','history'].includes(tab)" class="data-section"><div class="section-heading"><div><h2>{{ tab === 'overview' ? 'La evolución de tus lecturas' : 'Mediciones almacenadas' }}</h2><p>{{ tab === 'overview' ? 'Promedios por intervalo · hora de Tijuana' : 'Lecturas originales · hora de Tijuana' }}</p></div><div class="range-picker"><label class="sr-only" for="range">Rango de fechas</label><select id="range" v-model="range" @change="range !== 'custom' && loadRange()"><option value="1">Última hora</option><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 días</option><option value="custom">Rango personalizado</option></select><button class="secondary" @click="loadRange()" :disabled="queryBusy">{{ queryBusy ? 'Consultando…' : 'Actualizar' }}</button></div></div>
       <form v-if="range === 'custom'" class="custom-range" @submit.prevent="loadRange()"><label>Desde<input v-model="customFrom" type="datetime-local" required></label><label>Hasta<input v-model="customTo" type="datetime-local" required></label><button class="primary" :disabled="queryBusy">Aplicar rango</button><small>Se utiliza la zona horaria de este navegador.</small></form>
       <p v-if="rangeError" class="form-error" role="alert">{{ rangeError }}</p>
       <template v-if="tab === 'overview'"><div v-if="charts.length" class="charts-grid"><article v-for="metric in charts" :key="metric.field" class="chart-card"><h3>{{ metric.label }} <small>{{ metric.unit }}</small></h3><SensorChart :points="points" :field="metric.chart || metric.field" :label="metric.label" :unit="metric.unit" :color="metric.color" /></article></div><div v-else class="empty-state"><span>⌁</span><h3>Sin mediciones calibradas en este intervalo</h3><p>Prueba otro rango o espera la próxima comunicación del dispensador.</p></div><p v-if="chartMeta" class="aggregation-note">Cada punto resume {{ chartMeta.bucket_seconds }} segundos. Los valores originales se conservan en el historial.</p></template>
-      <template v-else><div class="table-wrap"><table><thead><tr><th>Fecha y hora · Tijuana</th><th v-for="m in metrics" :key="m.field">{{ m.label }} {{ m.unit }}</th></tr></thead><tbody><tr v-for="row in history.data" :key="row.id"><td>{{ date(row.received_at) }}</td><td v-for="m in metrics" :key="m.field">{{ reading(row,m.field) }}</td></tr><tr v-if="!history.data.length"><td colspan="5" class="empty-row">No hay mediciones en este rango.</td></tr></tbody></table></div><div class="pagination"><span>{{ format(history.total) }} lecturas · Página {{ history.current_page }} de {{ history.last_page }}</span><div><button class="secondary" :disabled="queryBusy || history.current_page <= 1" @click="loadRange(history.current_page - 1)">Anterior</button><button class="secondary" :disabled="queryBusy || history.current_page >= history.last_page" @click="loadRange(history.current_page + 1)">Siguiente</button></div></div></template>
+      <template v-else><div class="table-wrap"><table><thead><tr><th>Fecha y hora · Tijuana</th><th v-for="m in metrics" :key="m.field">{{ m.label }} {{ m.unit }}</th></tr></thead><tbody><tr v-for="row in history.data" :key="row.id"><td>{{ date(row.received_at) }}</td><td v-for="m in metrics" :key="m.field">{{ reading(row,m.field) }}</td></tr><tr v-if="!history.data.length"><td colspan="3" class="empty-row">No hay mediciones en este rango.</td></tr></tbody></table></div><div class="pagination"><span>{{ format(history.total) }} lecturas · Página {{ history.current_page }} de {{ history.last_page }}</span><div><button class="secondary" :disabled="queryBusy || history.current_page <= 1" @click="loadRange(history.current_page - 1)">Anterior</button><button class="secondary" :disabled="queryBusy || history.current_page >= history.last_page" @click="loadRange(history.current_page + 1)">Siguiente</button></div></div></template>
       </section>
       </main>
     </div>

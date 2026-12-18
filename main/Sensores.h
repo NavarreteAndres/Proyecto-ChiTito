@@ -3,23 +3,32 @@
 #include <Preferences.h>
 #include <algorithm>
 
-constexpr int FOOD = 25, WATER = 26, PUMP = 13, LEVEL = 18;
-// XKC-Y25-V measured on this installation: HIGH with water, LOW without water.
-constexpr int LEVEL_WET = HIGH, LEVEL_DRY = LOW;
+constexpr int FOOD = 25, RFID_SS = 26, RFID_RST = 27;
+constexpr int RFID_SCK = 18, RFID_MISO = 34, RFID_MOSI = 13;
+
 struct ServoConfig {
   int closed, opened, fine;
   uint32_t travel, limit, noFlow;
   float maximum, tolerance, fineAt;
 };
+// Matches the v3 layout exactly. Only the weight and hopper references are migrated.
+struct LegacySettings {
+  uint32_t version;
+  int32_t tare;
+  uint32_t stableCounts;
+  bool tared, levelVerified, pumpEnabled;
+  float scale, zero, empty, full, low;
+  float tdsScale, tdsLow, tdsHigh, mlPerSecond;
+  uint32_t pumpOn, pumpWait, pumpMax;
+  ServoConfig food, water;
+};
 struct Settings {
-  uint32_t version = 3;
+  uint32_t version = 4;
   int32_t tare = 0;
   uint32_t stableCounts = 0;
-  bool tared = false, levelVerified = false, pumpEnabled = false;
+  bool tared = false;
   float scale = 0, zero = 0, empty = 0, full = 0, low = 0;
-  float tdsScale = 0, tdsLow = 0, tdsHigh = 0, mlPerSecond = 0;
-  uint32_t pumpOn = 0, pumpWait = 0, pumpMax = 0;
-  ServoConfig food = {}, water = {};
+  ServoConfig food = {};
 };
 Settings cfg;
 Preferences nvs;
@@ -35,18 +44,11 @@ bool validFood(const ServoConfig &s) {
          between(s.tolerance, 0, s.maximum) && between(s.fineAt, 0, s.maximum) &&
          (s.fineAt == 0 || (s.fine > min(s.closed, s.opened) && s.fine < max(s.closed, s.opened)));
 }
-bool validPump(const Settings &s) {
-  return s.pumpOn > 0 && s.pumpOn <= s.pumpMax && s.pumpMax <= 60000 && s.pumpWait >= 1000 &&
-         s.pumpWait <= 86400000;
-}
 bool validSettings(const Settings &s) {
-  return s.version == 3 && s.stableCounts <= 100000 && between(s.tare, -8388608, 8388607) &&
+  return s.version == 4 && s.stableCounts <= 100000 && between(s.tare, -8388608, 8388607) &&
          between(abs(s.scale), 0, 1e7) && between(s.zero, 0, 100) && between(s.full, 0, 4000) &&
          between(s.empty, 0, 4000) && (s.full == 0 || s.full < s.empty) && between(s.low, 0, 100) &&
-         between(s.tdsScale, 0, 10000) && between(s.tdsLow, 0, s.tdsHigh) &&
-         between(s.tdsHigh, 0, 1000) && between(s.mlPerSecond, 0, 10000) &&
-         (!s.food.limit || validFood(s.food)) && (!s.water.limit || validServo(s.water, 5000)) &&
-         (!s.pumpOn || validPump(s));
+         (!s.food.limit || validFood(s.food));
 }
 bool save(const Settings &next) {
   if (!validSettings(next) || nvs.putBytes("settings", &next, sizeof next) != sizeof next)
@@ -85,15 +87,7 @@ struct Window {
   }
   bool stable(float span) const { return spread() <= span; }
 };
-Window weight, distance, tds;
-byte wetSamples = 0, drySamples = 0;
-uint32_t lastWetSample = 0;
-bool highLevelVerified = false;
-bool waterKnown() {
-  return highLevelVerified && cfg.levelVerified && millis() - lastWetSample <= 150 &&
-         (wetSamples >= 5 || drySamples >= 5);
-}
-bool wet() { return waterKnown() && wetSamples >= 5 && digitalRead(LEVEL) == LEVEL_WET; }
+Window weight, distance;
 float grams() {
   if (!cfg.tared || cfg.scale == 0)
     return NAN;
@@ -104,8 +98,4 @@ float grams() {
 }
 bool stableWeight() {
   return weight.stable(cfg.stableCounts ? cfg.stableCounts : max(8.0f, abs(cfg.scale) * cfg.zero));
-}
-float ppmBase(float mv) {
-  float v = mv / 1000;
-  return 0.5f * ((133.42f * v - 255.86f) * v + 857.39f) * v;
 }

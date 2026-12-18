@@ -29,12 +29,14 @@ class TelemetryIngestor
             $values[$field]=$v;
         }
         if (array_key_exists('version',$data)) {
-            if ($data['version'] === 3) $values += $this->currentSensors($data);
+            if ($data['version'] === 4) $values += $this->foodSensors($data);
+            elseif ($data['version'] === 3) $values += $this->currentSensors($data);
             elseif ($data['version'] !== 2) throw new InvalidArgumentException('Unsupported telemetry version');
             else $values += $this->sensorValues($data);
         }
-        DB::transaction(function() use($values){
+        DB::transaction(function() use($values,$data){
             $d=Device::where('identifier',config('chitito.device'))->lockForUpdate()->firstOrFail();
+            if (($data['version']??null)===4 && !$this->feed($d,$data)) return;
             $d->measurements()->create($values+['received_at'=>now()]);
             $estado = ['last_seen_at'=>now(),'broker_status'=>'online'];
             if (isset($values['sensores']['mascota'])) {
@@ -107,6 +109,80 @@ class TelemetryIngestor
             'sensores'=>array_intersect_key($data,array_flip(['estados','agua','tds_estado','modo','habilitado','estable','session','bajo_pct','progreso','agua_prueba','tds_cambio']))];
     }
 
+    public static function validUid(mixed $uid): bool
+    {
+        return is_string($uid) && preg_match('/^(?:[A-F0-9]{8}|[A-F0-9]{14}|[A-F0-9]{20})$/D',$uid)===1;
+    }
+
+    private function foodSensors(array $data): array
+    {
+        $states=$data['estados']??null;
+        if (!is_array($states)) throw new InvalidArgumentException('Missing sensor state');
+        foreach (['gramos'=>5000,'nivel_pct'=>100] as $key=>$max) {
+            $value=$data[$key]??null;
+            $state=$states[$key]??null;
+            if (!in_array($state,['ok','pending','unavailable'],true) ||
+                ($state==='ok' ? !$this->bounded($value,$max) : $value!==null))
+                throw new InvalidArgumentException('Invalid food reading');
+        }
+        foreach (['session','sequence','motion_epoch'] as $key) {
+            if (!is_int($data[$key]??null) || !$this->bounded($data[$key],4294967295))
+                throw new InvalidArgumentException('Invalid sequence');
+        }
+        foreach (['estable','habilitado','rfid_ready','rfid_busy','rfid_crowded','servo_calibrated'] as $key) {
+            if (!is_bool($data[$key]??null)) throw new InvalidArgumentException('Invalid device flag');
+        }
+        $tags=$data['tags']??null;
+        if (!is_array($tags) || !array_is_list($tags) || count($tags)>4 ||
+            !in_array($data['modo']??null,['idle','food','closing_food','calibrating','error'],true) ||
+            !$this->bounded($data['bajo_pct']??null,100) ||
+            (isset($data['progreso']) && !$this->bounded($data['progreso'],100)) ||
+            (isset($data['gate_angle']) && (!is_int($data['gate_angle']) || !$this->bounded($data['gate_angle'],180))))
+            throw new InvalidArgumentException('Invalid RFID or servo state');
+        foreach ($tags as $uid) if (!self::validUid($uid)) throw new InvalidArgumentException('Invalid RFID');
+        return ['gramos'=>$data['gramos']??null,'sensores'=>[
+            'estados'=>array_intersect_key($states,['gramos'=>true,'nivel_pct'=>true]),
+        ]+array_intersect_key($data,array_flip(['session','estable','bajo_pct','modo','habilitado','progreso',
+            'rfid_ready','rfid_busy','servo_calibrated','gate_angle']))];
+    }
+
+    private function feed(Device $device, array $data): bool
+    {
+        $previous=$device->feeding_state??[];
+        if (($previous['session']??null)===$data['session'] &&
+            ($previous['sequence']??0)>=$data['sequence']) return false;
+        $tags=array_values(array_unique($data['tags']));
+        $pet=null;
+        if (count($tags)===1 && !$data['rfid_crowded'] && $data['rfid_ready'] && !$data['rfid_busy']) {
+            $pet=DB::table('pet_tags')->join('pets','pets.id','=','pet_tags.pet_id')
+                ->where('pets.device_id',$device->id)->whereNull('pets.deleted_at')->where('uid',$tags[0])
+                ->value('pets.id');
+        }
+        $identity=match(true) {
+            !$data['rfid_ready'] || $data['rfid_busy'] => 'none',
+            $data['rfid_crowded'] || count($tags)>1 => 'ambiguous',
+            $pet!==null => 'known',
+            count($tags)===1 => 'unknown',
+            default => 'none',
+        };
+        $at=now();
+        [$state,$entry,$identified]=app(FeedingTracker::class)->advance($previous,[
+            'at'=>$at->timestamp, 'session'=>$data['session'], 'sequence'=>$data['sequence'],
+            'epoch'=>$data['motion_epoch'], 'weight'=>$data['estable'] && isset($data['gramos'])?(float)$data['gramos']:null,
+            'identity'=>$identity, 'pet'=>$pet===null?null:(int)$pet,
+            'idle'=>$data['modo']==='idle' && !$data['rfid_busy'] && $data['session']>0,
+        ],max(5,min(90,config('chitito.feeding_grace_seconds'))),
+          max(1,min(100,config('chitito.feeding_min_grams'))));
+        if ($identified!==null) DB::table('pet_identifications')->insert([
+            'device_id'=>$device->id,'pet_id'=>$identified,'identified_at'=>$at]);
+        if ($entry) {
+            $entry['pet_name']=$entry['pet_id'] ? DB::table('pets')->where('id',$entry['pet_id'])->value('nombre') : null;
+            DB::table('feeding_sessions')->insert(['device_id'=>$device->id]+$entry);
+        }
+        $device->feeding_state=$state;
+        return true;
+    }
+
     private function bounded(mixed $value, int $max): bool
     {
         return (is_int($value) || is_float($value)) && $value>=0 && $value<=$max;
@@ -124,8 +200,13 @@ class TelemetryIngestor
             || ($amount!==null && !$this->bounded($amount,5000))
             || ($error!==null && (!is_string($error) || !preg_match('/^[a-z_]{1,64}$/D',$error)))) return false;
         $device=Device::where('identifier',config('chitito.device'))->firstOrFail();
-        return DB::table('operations')->where('device_id',$device->id)->where('id',$id)
+        $uid=$data['uid']??null;
+        if ($uid!==null && (!self::validUid($uid) || $state!=='done')) return false;
+        $query=DB::table('operations')->where('device_id',$device->id)->where('id',$id)
             ->whereIn('state',$state==='running'?['sent','uncertain']:['sent','uncertain','running'])
-            ->update(['state'=>$state,'amount'=>$amount,'error'=>$error,'updated_at'=>now()])===1;
+            ;
+        if ($uid!==null) $query->where('type','rfid_enroll')->where('created_at','>=',now()->subSeconds(150));
+        elseif ($state==='done') $query->where('type','!=','rfid_enroll');
+        return $query->update(['state'=>$state,'amount'=>$amount,'error'=>$error,'rfid_uid'=>$uid,'updated_at'=>now()])===1;
     }
 }

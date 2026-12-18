@@ -160,3 +160,12 @@ button,select { min-height:44px }
 
 .dispense-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 16rem),1fr)); gap:18px; }
 .dispense-grid h3,.dispense-grid .water-indicator { margin:0; }
+
+.overview-actions,.compact-form { margin:1rem 0; }
+.tag-entry,.comparison-row { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.5rem; }
+.comparison-row meter { flex:1 0 5rem; }
+.pet-dialog { width:min(34rem,calc(100% - 2rem)); border:1px solid #d7decb; border-radius:1rem; padding:1.25rem; color:#334031; }
+.pet-dialog::backdrop { background:#28332c80; }
+.portion-list { display:grid; gap:.7rem; border:1px solid #d7decb; border-radius:.6rem; }
+.portion-list label { display:flex; align-items:center; gap:.6rem; }
+.portion-list input[type=radio] { width:auto; }

@@ -5,6 +5,8 @@
 #include <HX711.h>
 #include <VL53L1X.h>
 #include <Wire.h>
+#include <SPI.h>
+#include <MFRC522.h>
 #include <time.h>
 #include <atomic>
 #include "Sensores.h"
@@ -24,16 +26,25 @@ struct Packet {
 };
 QueueHandle_t commands, reports, telemetry;
 
-enum Mode { IDLE, SERVING_FOOD, SERVING_WATER, PUMP_RUNNING, CLOSING, ERROR };
+enum Mode { IDLE, SERVING_FOOD, CLOSING, CALIBRATING, ERROR };
 Mode mode = IDLE;
-bool armed = false, fine = false, waterCycle = false;
-uint32_t started = 0, deadline = 0, closedAt = 0, lastPump = 0, lastProgress = 0;
+bool armed = false, fine = false;
+uint32_t deadline = 0, closedAt = 0, lastProgress = 0, motionEpoch = 0;
 Orders orders;
-uint64_t commandId = 0;
-float initial = 0, target = 0, progress = 0, waterEstimate = 0;
+uint64_t commandId = 0, enrollmentId = 0;
+uint32_t enrollmentDeadline = 0, enrollmentSession = 0;
+float initial = 0, target = 0, progress = 0;
 const char *failure = nullptr;
-uint32_t sampleWaterMs = 0;
-bool waterTest = false;
+MFRC522 rfid(RFID_SS, RFID_RST);
+bool readerReady = false;
+int jogPosition = -1;
+struct Observation {
+  char uid[21] = {};
+  uint32_t seen = 0;
+};
+Observation observations[4];
+uint32_t crowdedAt = 0;
+bool crowded = false;
 
 void outputPacket(JsonDocument &doc, QueueHandle_t queue, bool overwrite = false) {
   Packet packet{};
@@ -45,7 +56,8 @@ void outputPacket(JsonDocument &doc, QueueHandle_t queue, bool overwrite = false
   else
     xQueueSend(queue, &packet, 0);
 }
-void reply(uint64_t id, const char *state, const char *error = nullptr, float amount = NAN) {
+void reply(uint64_t id, const char *state, const char *error = nullptr, float amount = NAN,
+           const char *uid = nullptr) {
   if (!id)
     return;
   JsonDocument doc;
@@ -55,6 +67,8 @@ void reply(uint64_t id, const char *state, const char *error = nullptr, float am
     doc["error"] = error;
   if (isfinite(amount))
     doc["amount"] = amount;
+  if (uid)
+    doc["uid"] = uid;
   outputPacket(doc, reports);
 }
 void receive(char *topic, byte *data, unsigned int length) {
@@ -100,113 +114,149 @@ bool angle(int pin, int degrees) {
     return false;
   return ledcWrite(pin, map(degrees, 0, 180, 3277, 6554));
 }
+bool reached(uint32_t at) { return int32_t(millis() - at) >= 0; }
+
+void releaseServo() {
+  ledcDetach(FOOD);
+  pinMode(FOOD, OUTPUT);
+  digitalWrite(FOOD, LOW);
+}
+
 void closeGate(const char *why) {
   failure = why;
-  const auto &s = waterCycle ? cfg.water : cfg.food;
-  if (!angle(waterCycle ? WATER : FOOD, s.closed))
+  if (!angle(FOOD, cfg.food.closed))
     failure = "servo_output";
   closedAt = millis();
   mode = CLOSING;
 }
-bool reached(uint32_t at) { return int32_t(millis() - at) >= 0; }
+
 void tickActuators() {
-  uint32_t now = millis();
-  if (mode == PUMP_RUNNING && (!armed || !wet() || reached(deadline))) {
-    digitalWrite(PUMP, LOW);
+  const uint32_t now = millis();
+  if (mode == CALIBRATING && (!armed || !session.load() || reached(deadline))) {
+    releaseServo();
+    reply(commandId, armed && session.load() ? "done" : "failed",
+          armed && session.load() ? nullptr : "stopped");
+    commandId = 0;
     mode = IDLE;
-    lastPump = now;
-  }
-  if (mode == SERVING_WATER) {
-    if (!armed || !wet())
-      closeGate("water_interlock");
-    else if (reached(deadline))
-      closeGate(nullptr);
   }
   if (mode == SERVING_FOOD) {
-    float g = grams();
-    if (waterTest) {
-      if (!armed || reached(deadline))
-        closeGate(armed ? nullptr : "stopped");
-    } else if (!armed || !isfinite(g) || g < initial - cfg.food.tolerance || reached(deadline)) {
+    const float weight = grams();
+    const auto &servo = cfg.food;
+    if (!armed || (commandId && !session.load()) || !isfinite(weight) ||
+        weight < initial - servo.tolerance || reached(deadline)) {
       closeGate("food_interlock");
     } else {
-      float added = g - initial;
-      if (added >= target - cfg.food.tolerance)
+      const float added = weight - initial;
+      if (added >= target - servo.tolerance)
         closeGate(nullptr);
       else if (added > progress + max(1.0f, cfg.zero)) {
         progress = added;
         lastProgress = now;
-      } else if (now - lastProgress >= cfg.food.noFlow)
+      } else if (now - lastProgress >= servo.noFlow)
         closeGate("no_food_flow");
-      if (mode == SERVING_FOOD && !fine && cfg.food.fineAt > 0 &&
-          target - added <= cfg.food.fineAt) {
+      if (mode == SERVING_FOOD && !fine && servo.fineAt > 0 && target - added <= servo.fineAt) {
         fine = true;
-        if (!angle(FOOD, cfg.food.fine))
+        if (!angle(FOOD, servo.fine))
           closeGate("servo_output");
       }
     }
   }
-  if (mode == CLOSING) {
-    auto &s = waterCycle ? cfg.water : cfg.food;
-    if (now - closedAt >= s.travel) {
-      float end = grams();
-      float actual = waterCycle ? (!failure ? waterEstimate : NAN) : max(0.f, end - initial);
-      if (!waterCycle && !waterTest && (!isfinite(end) || !stableWeight())) {
-        if (now - closedAt < s.travel + 1200)
-          return;
+  if (mode == CLOSING && now - closedAt >= cfg.food.travel) {
+    const float end = grams();
+    float actual = NAN;
+    if (!isfinite(end) || !stableWeight()) {
+      if (now - closedAt < cfg.food.travel + 1200)
+        return;
+      if (!failure)
         failure = "unstable_final_weight";
-        actual = NAN;
-      }
-      if (!waterCycle && !waterTest && !failure && abs(actual - target) > s.tolerance)
+    } else {
+      actual = max(0.f, end - initial);
+      if (!failure && abs(actual - target) > cfg.food.tolerance)
         failure = "outside_tolerance";
-      if (waterCycle && waterTest && !failure)
-        sampleWaterMs = deadline - started;
-      int pin = waterCycle ? WATER : FOOD;
-      ledcDetach(pin);
-      pinMode(pin, OUTPUT);
-      digitalWrite(pin, LOW);
-      reply(commandId, failure ? "failed" : "done", failure, actual);
-      commandId = 0;
-      mode = failure ? ERROR : IDLE;
-      if (failure)
-        armed = false;
     }
-  }
-  if (mode == IDLE && armed && cfg.pumpEnabled && validPump(cfg) && wet() &&
-      now - lastPump >= cfg.pumpWait) {
-    deadline = now + min(cfg.pumpOn, cfg.pumpMax);
-    mode = PUMP_RUNNING;
-    digitalWrite(PUMP, HIGH);
+    releaseServo();
+    reply(commandId, failure ? "failed" : "done", failure, actual);
+    commandId = 0;
+    mode = failure ? ERROR : IDLE;
+    if (failure)
+      armed = false;
   }
 }
-// Separate NVS key keeps existing food and water settings compatible.
-float waterReference = 0;
-int levelCheck = -1;
-uint32_t levelCheckAt = 0, outsideSince = 0;
-bool outsideTracking = false;
 
-const char *waterTrend(float mv) {
-  if (!between(waterReference, 1, 2300)) return "pending";
-  if (!wet() || !isfinite(mv)) {
-    outsideTracking = false;
-    return "unavailable";
+void scanTags() {
+  static uint32_t lastPoll = 0;
+  const uint32_t now = millis();
+  if (enrollmentId && (reached(enrollmentDeadline) || session.load() != enrollmentSession)) {
+    reply(enrollmentId, "failed", "rfid_timeout");
+    enrollmentId = 0;
   }
-  // Minimum signal difference and persistence suppress brief fluctuations.
-  const float deviation = abs(mv - waterReference);
-  if (deviation <= max(20.f, waterReference * 0.15f)) {
-    outsideTracking = false;
-    return "similar";
+  if (now - lastPoll < 125)
+    return;
+  lastPoll = now;
+  const byte readerVersion = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  readerReady = readerVersion != 0 && readerVersion != 0xff;
+  if (!readerReady)
+    return;
+  byte response[2], length = sizeof response;
+  const auto wake = rfid.PICC_WakeupA(response, &length);
+  if (wake == MFRC522::STATUS_COLLISION) {
+    crowded = true;
+    crowdedAt = now;
+    if (enrollmentId) {
+      reply(enrollmentId, "rejected", "multiple_tags");
+      enrollmentId = 0;
+    }
+    return;
   }
-  if (!outsideTracking) {
-    outsideTracking = true;
-    outsideSince = millis();
+  if (wake != MFRC522::STATUS_OK || !rfid.PICC_ReadCardSerial())
+    return;
+  char uid[21] = {};
+  const byte len = rfid.uid.size;
+  if (len == 4 || len == 7 || len == 10) {
+    for (byte i = 0; i < len; i++)
+      snprintf(uid + 2 * i, 3, "%02X", rfid.uid.uidByte[i]);
+    if (enrollmentId) {
+      reply(enrollmentId, "done", nullptr, NAN, uid);
+      enrollmentId = 0;
+    } else {
+      Observation *slot = nullptr;
+      for (auto &o : observations)
+        if (strcmp(o.uid, uid) == 0)
+          slot = &o;
+      if (!slot) {
+        for (auto &o : observations)
+          if (!o.uid[0] || now - o.seen > 2800) {
+            slot = &o;
+            break;
+          }
+      }
+      if (slot) {
+        strcpy(slot->uid, uid);
+        slot->seen = now;
+      } else {
+        crowded = true;
+        crowdedAt = now;
+      }
+    }
   }
-  return millis() - outsideSince >= 10000 ? "changed" : "checking";
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
+
+bool tagNearPlate() {
+  const uint32_t now = millis();
+  if (crowded && now - crowdedAt <= 2800)
+    return true;
+  for (const auto &o : observations)
+    if (o.uid[0] && now - o.seen <= 2800)
+      return true;
+  return false;
 }
 
 void dispatch(JsonObjectConst order, bool local) {
   uint64_t id = 0;
   if (!local) {
+    if (!order["protocol"].is<int>() || order["protocol"].as<int>() != 4) return;
     if (!order["id"].is<uint64_t>() || !order["session"].is<uint32_t>() ||
         !order["expires"].is<int64_t>())
       return;
@@ -229,7 +279,7 @@ void dispatch(JsonObjectConst order, bool local) {
   if (local && (type == "arm" || type == "reset") && (mode == IDLE || mode == ERROR)) {
     armed = type == "arm";
     mode = IDLE;
-    lastPump = millis();
+    jogPosition = -1;
     return;
   }
   if (mode != IDLE) {
@@ -239,106 +289,85 @@ void dispatch(JsonObjectConst order, bool local) {
   JsonObjectConst p = order["params"].as<JsonObjectConst>();
   auto num = [p](const char *key) { return p[key].is<float>() ? p[key].as<float>() : NAN; };
   float value = num("value");
-  if (local && type == "test_pump" && armed && wet() && validPump(cfg) &&
-      between(value, 1, cfg.pumpMax)) {
-    deadline = millis() + uint32_t(value);
-    mode = PUMP_RUNNING;
-    digitalWrite(PUMP, HIGH);
+  if (type == "rfid_enroll") {
+    if (local || !readerReady || enrollmentId || !p["seconds"].is<int>() ||
+        !between(num("seconds"), 5, 120)) {
+      reply(id, "rejected", "rfid_unavailable");
+      return;
+    }
+    enrollmentId = id;
+    enrollmentSession = session.load();
+    enrollmentDeadline = millis() + uint32_t(num("seconds") * 1000);
+    reply(id, "running");
     return;
   }
-  Settings next = cfg;
-  if (type == "serve_food" || type == "serve_water" || type == "test_food" ||
-      type == "test_water") {
-    bool test = type.startsWith("test_");
-    bool water = type == "serve_water" || type == "test_water";
-    const auto &s = water ? cfg.water : cfg.food;
-    if (!armed || (test && !local) || !(water ? validServo(s, 5000) : validFood(s))) {
+  if (enrollmentId) {
+    reply(id, "rejected", "busy");
+    return;
+  }
+  if (type == "gate_origin" && local && armed && p["value"].is<int>() && between(value, 0, 180)) {
+    jogPosition = int(value);
+    return;
+  }
+  if (type == "gate_jog") {
+    if (local || !armed || jogPosition < 0 || !p["value"].is<int>() ||
+        !between(jogPosition + value, 0, 180) || abs(value) > 5 || value == 0) {
+      reply(id, "rejected", "gate_jog_interlock");
+      return;
+    }
+    if (!angle(FOOD, jogPosition + int(value))) {
+      armed = false;
+      reply(id, "failed", "servo_output");
+      return;
+    }
+    jogPosition += int(value);
+    motionEpoch++;
+    commandId = id;
+    deadline = millis() + 500;
+    mode = CALIBRATING;
+    reply(id, "running");
+    return;
+  }
+  if (type == "serve_food") {
+    if (tagNearPlate()) {
+      reply(id, "rejected", "pet_near_plate");
+      return;
+    }
+    const auto &servo = cfg.food;
+    if (!armed || !validFood(servo)) {
       reply(id, "rejected", "actuator_not_ready");
       return;
     }
     float g = grams();
-    if (water ? !wet() : (!test && (!isfinite(g) || !stableWeight()))) {
+    if (!isfinite(g) || !stableWeight()) {
       reply(id, "rejected", "sensor_interlock");
       return;
     }
-    uint32_t duration = s.limit - s.travel;
-    if (test) {
-      if (!between(value, s.travel, duration)) {
-        Serial.println("Tiempo de prueba inválido.");
-        return;
-      }
-      duration = value;
-    } else if (!between(value, 1, s.maximum) ||
-               (!water && (g + value + s.tolerance > 5000 || value <= s.tolerance))) {
+    if (!between(value, 1, servo.maximum) || g + value + servo.tolerance > 5000 ||
+        value <= servo.tolerance) {
       reply(id, "rejected", "amount_out_of_range");
       return;
-    } else if (water) {
-      float ms = value * 1000 / cfg.mlPerSecond;
-      if (!between(ms, s.travel, duration)) {
-        reply(id, "rejected", "water_calibration_or_limit");
-        return;
-      }
-      duration = ms;
     }
-    if (!angle(water ? WATER : FOOD, s.opened)) {
+    if (!angle(FOOD, servo.opened)) {
+      armed = false;
       reply(id, "failed", "servo_output");
       return;
     }
     commandId = id;
-    waterCycle = water;
-    waterTest = test;
-    if (water && test)
-      sampleWaterMs = 0;
-    waterEstimate = water ? duration * cfg.mlPerSecond / 1000 : NAN;
+    motionEpoch++;
     initial = g;
     target = value;
     progress = 0;
     fine = false;
-    lastProgress = started = millis();
-    deadline = started + duration;
-    mode = water ? SERVING_WATER : SERVING_FOOD;
+    lastProgress = millis();
+    deadline = lastProgress + servo.limit - servo.travel;
+    mode = SERVING_FOOD;
     reply(id, "running");
     return;
   }
 
-  float raw = weight.value(), mm = distance.value(), mv = tds.value();
-  if (type == "water_dry" || type == "water_wet" || type == "water_reference") {
-    if (armed) { reply(id, "rejected", "actuator_interlock"); return; }
-    if (type == "water_reference") {
-      if (!wet() || !tds.stable(20) || !between(mv, 1, 2300)) {
-        reply(id, "rejected", "water_reference_unstable");
-        return;
-      }
-      if (nvs.putFloat("water-ref", mv) != sizeof(float)) {
-        reply(id, "failed", "settings_not_saved");
-        return;
-      }
-      waterReference = mv;
-      outsideTracking = false;
-    } else {
-      const int expected = type == "water_wet" ? LEVEL_WET : LEVEL_DRY;
-      const bool stable = millis() - lastWetSample <= 150 &&
-        (expected == LEVEL_WET ? wetSamples >= 5 : drySamples >= 5);
-      if (!stable || digitalRead(LEVEL) != expected) {
-        reply(id, "rejected", "water_level_not_detected");
-        return;
-      }
-      if (levelCheck >= 0 && levelCheck != expected && millis() - levelCheckAt <= 1200000) {
-        next.levelVerified = true;
-        if (!save(next) || nvs.putBool("water-high-ok", true) != sizeof(bool)) {
-          reply(id, "failed", "settings_not_saved");
-          return;
-        }
-        highLevelVerified = true;
-        levelCheck = -1;
-      } else {
-        levelCheck = expected;
-        levelCheckAt = millis();
-      }
-    }
-    reply(id, "done");
-    return;
-  }
+  Settings next = cfg;
+  float raw = weight.value(), mm = distance.value();
   if (type == "tare" && stableWeight()) {
     next.tare = lround(raw);
     next.tared = true;
@@ -355,15 +384,7 @@ void dispatch(JsonObjectConst order, bool local) {
     next.low = num("low");
   } else if (type == "stability" && p["value"].is<uint32_t>() && between(value, 1, 100000)) {
     next.stableCounts = value;
-  } else if (type == "tds" && between(value, 1, 1000) && tds.stable(20) && mv > 0)
-    next.tdsScale = value / ppmBase(mv);
-  else if (type == "tds_limits" && between(value, 0, 999) &&
-           between(num("high"), value + 1, 1000)) {
-    next.tdsLow = value;
-    next.tdsHigh = num("high");
-  } else if (type == "water_volume" && sampleWaterMs && between(value, 1, 5000)) {
-    next.mlPerSecond = value * 1000 / sampleWaterMs;
-  } else if (type == "food_servo" || type == "water_servo") {
+  } else if (type == "food_servo") {
     if (!p["closed"].is<int>() || !p["opened"].is<int>() || !p["travel"].is<uint32_t>() ||
         !p["limit"].is<uint32_t>() || !between(num("maximum"), 1, 5000)) {
       reply(id, "rejected", "invalid_servo");
@@ -378,29 +399,12 @@ void dispatch(JsonObjectConst order, bool local) {
                   num("maximum"),
                   num("tolerance"),
                   num("fine_at")};
-    if (type == "food_servo" ? !validFood(s) : !validServo(s, 5000)) {
+    if (!validFood(s) || armed) {
       reply(id, "rejected", "invalid_servo");
       return;
     }
-    if (type == "food_servo")
-      next.food = s;
-    else {
-      next.water = s;
-      next.mlPerSecond = 0;
-      sampleWaterMs = 0;
-    }
-    armed = false;
-  } else if (type == "pump" && p["enabled"].is<bool>() && p["on"].is<uint32_t>() &&
-             p["wait"].is<uint32_t>() && p["max"].is<uint32_t>()) {
-    next.pumpEnabled = p["enabled"];
-    next.pumpOn = p["on"];
-    next.pumpWait = p["wait"];
-    next.pumpMax = p["max"];
-    if (!validPump(next)) {
-      reply(id, "rejected", "invalid_pump");
-      return;
-    }
-    armed = false;
+    next.food = s;
+    jogPosition = -1;
   } else {
     reply(id, "rejected", "invalid_or_unstable");
     if (local)
@@ -408,23 +412,26 @@ void dispatch(JsonObjectConst order, bool local) {
     return;
   }
   bool ok = save(next);
+  if (ok)
+    motionEpoch++;
   reply(id, ok ? "done" : "failed", ok ? nullptr : "settings_not_saved");
   if (local)
     Serial.println(ok ? "Guardado" : "No guardado");
 }
 void snapshot() {
-  float g = grams(), d = distance.value(), v = tds.value();
+  static uint32_t sequence = 0;
+  float g = grams(), d = distance.value();
   bool weightCal = cfg.tared && cfg.scale != 0, foodCal = cfg.full > 0 && cfg.empty > cfg.full;
-  float ppm = cfg.tdsScale > 0 && isfinite(v) ? cfg.tdsScale * ppmBase(v) : NAN;
   JsonDocument doc;
-  doc["version"] = 3;
+  doc["version"] = 4;
+  doc["sequence"] = ++sequence;
+  doc["motion_epoch"] = motionEpoch;
   doc["device"] = "device01";
   doc["session"] = session.load();
   doc["peso_raw"] = nullptr;
   doc["distancia_mm"] = nullptr;
   doc["nivel_pct"] = nullptr;
   doc["gramos"] = nullptr;
-  doc["ppm"] = nullptr;
   if (weight.fresh())
     doc["peso_raw"] = lround(weight.value() - cfg.tare);
   if (isfinite(d))
@@ -434,57 +441,68 @@ void snapshot() {
         lround(constrain((cfg.empty - d) * 100 / (cfg.empty - cfg.full), 0.f, 100.f));
   if (isfinite(g))
     doc["gramos"] = g;
-  if (between(ppm, 0, 1000))
-    doc["ppm"] = ppm;
   doc["estados"]["gramos"] = !weight.fresh() ? "unavailable"
                              : !weightCal    ? "pending"
                              : isfinite(g)   ? "ok"
                                              : "unavailable";
   doc["estados"]["nivel_pct"] = !isfinite(d) ? "unavailable" : foodCal ? "ok" : "pending";
-  doc["estados"]["ppm"] = !tds.fresh()            ? "unavailable"
-                          : cfg.tdsScale == 0     ? "pending"
-                          : between(ppm, 0, 1000) ? "ok"
-                                                  : "unavailable";
-  if (levelCheck >= 0 && millis() - levelCheckAt > 1200000) levelCheck = -1;
-  doc["agua_prueba"] = levelCheck == LEVEL_WET ? "wet" : levelCheck == LEVEL_DRY ? "dry" : "none";
-  doc["tds_cambio"] = waterTrend(v);
-  doc["agua"] = !waterKnown() ? "unknown" : wet() ? "enough" : "low";
-  doc["tds_estado"] = !tds.fresh()                            ? "unavailable"
-                      : cfg.tdsScale == 0 || cfg.tdsHigh == 0 ? "pending"
-                      : !between(ppm, 0, 1000)                ? "unavailable"
-                      : between(ppm, cfg.tdsLow, cfg.tdsHigh) ? "normal"
-                                                              : "maintenance";
+  doc["rfid_ready"] = readerReady;
+  doc["rfid_busy"] = enrollmentId != 0;
+  doc["rfid_crowded"] = crowded && millis() - crowdedAt <= 2800;
+  auto tags = doc["tags"].to<JsonArray>();
+  if (readerReady && !enrollmentId) {
+    for (const auto &o : observations)
+      if (o.uid[0] && millis() - o.seen <= 2800)
+        tags.add(o.uid);
+  }
+  doc["servo_calibrated"] = validFood(cfg.food);
+  doc["gate_angle"] = nullptr;
+  if (jogPosition >= 0)
+    doc["gate_angle"] = jogPosition;
   doc["estable"] = stableWeight();
   doc["bajo_pct"] = cfg.low;
-  doc["modo"] = mode == CLOSING         ? (waterCycle ? "closing_water" : "closing_food")
-                : mode == SERVING_FOOD  ? "food"
-                : mode == SERVING_WATER ? "water"
-                : mode == PUMP_RUNNING  ? "pump"
-                : mode == ERROR         ? "error"
-                                        : "idle";
+  doc["modo"] = mode == CLOSING        ? "closing_food"
+                : mode == SERVING_FOOD ? "food"
+                : mode == CALIBRATING  ? "calibrating"
+                : mode == ERROR        ? "error"
+                                       : "idle";
   doc["habilitado"] = armed;
   doc["progreso"] = nullptr;
-  if (mode == SERVING_FOOD && !waterTest)
+  if (mode == SERVING_FOOD)
     doc["progreso"] = constrain(progress * 100 / target, 0.f, 100.f);
-  if (mode == SERVING_WATER && !waterTest)
-    doc["progreso"] = constrain((millis() - started) * 100.f / (deadline - started), 0.f, 100.f);
   outputPacket(doc, telemetry, true);
 }
 void setup() {
   Serial.begin(115200);
-  for (int pin : {PUMP, FOOD, WATER}) {
-    digitalWrite(pin, LOW);
-    pinMode(pin, OUTPUT);
-  }
-  pinMode(LEVEL, INPUT_PULLDOWN);
-  analogSetPinAttenuation(34, ADC_11db);
-  nvs.begin("chitito-v3");
-  highLevelVerified = nvs.getBool("water-high-ok", false);
-  waterReference = nvs.getFloat("water-ref", 0);
+  digitalWrite(FOOD, LOW);
+  pinMode(FOOD, OUTPUT);
+  nvs.begin("chitito-v4");
   Settings stored;
   if (nvs.getBytesLength("settings") == sizeof stored &&
-      nvs.getBytes("settings", &stored, sizeof stored) == sizeof stored && validSettings(stored))
+      nvs.getBytes("settings", &stored, sizeof stored) == sizeof stored && validSettings(stored)) {
     cfg = stored;
+  } else {
+    Preferences legacy;
+    LegacySettings old;
+    if (legacy.begin("chitito-v3", true) && legacy.getBytesLength("settings") == sizeof old &&
+        legacy.getBytes("settings", &old, sizeof old) == sizeof old && old.version == 3) {
+      Settings migrated;
+      migrated.tare = old.tare;
+      migrated.tared = old.tared;
+      migrated.scale = old.scale;
+      migrated.stableCounts = old.stableCounts;
+      migrated.zero = old.zero;
+      migrated.empty = old.empty;
+      migrated.full = old.full;
+      migrated.low = old.low;
+      if (validSettings(migrated)) {
+        cfg = migrated;
+        save(migrated);
+      }
+    }
+  }
+  SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS);
+  rfid.PCD_Init();
   scale.begin(17, 16);
   Wire.begin(21, 22);
   Wire.setClock(400000);
@@ -510,19 +528,11 @@ void setup() {
   xTaskCreate(network, "chitito-mqtt", 8192, nullptr, 1, nullptr);
 }
 void loop() {
-  static uint32_t hx = 0, tofAt = 0, retry = 0, levelAt = 0, oldSnapshot = 0, analogAt = 0;
+  static uint32_t hx = 0, tofAt = 0, retry = 0, oldSnapshot = 0;
   static bool tofReady = false;
   static String line;
   static bool overflow = false;
   uint32_t now = millis();
-  if (now - levelAt >= 20) {
-    if (now - levelAt > 150)
-      wetSamples = drySamples = 0;
-    levelAt = lastWetSample = now;
-    bool active = digitalRead(LEVEL) == LEVEL_WET;
-    wetSamples = active ? min(5, wetSamples + 1) : 0;
-    drySamples = active ? 0 : min(5, drySamples + 1);
-  }
   if (now - hx >= 80 && scale.is_ready()) {
     hx = now;
     long v = scale.read();
@@ -555,14 +565,8 @@ void loop() {
       tofReady = false;
     }
   }
-  if (now - analogAt >= 100) {
-    analogAt = now;
-    int mv = analogReadMilliVolts(34);
-    if (mv > 0 && mv <= 2300)
-      tds.add(mv);
-    else
-      tds.clear();
-  }
+  if (mode == IDLE)
+    scanTags();
   Packet packet;
   JsonDocument doc;
   if (commands && xQueueReceive(commands, &packet, 0) == pdTRUE &&
@@ -573,10 +577,9 @@ void loop() {
     if (c == '\n') {
       line.trim();
       if (!overflow && line == "leer")
-        Serial.printf("HX %.0f, amplitud %.0f, estable %d, ToF %.0f mm, nivel GPIO %d, TDS %.0f "
-                      "mV, modo %d\n",
+        Serial.printf("HX %.0f, amplitud %.0f, estable %d, ToF %.0f mm, RFID %d, modo %d\n",
                       weight.value(), weight.spread(), stableWeight(), distance.value(),
-                      digitalRead(LEVEL), tds.value(), mode);
+                      readerReady, mode);
       else if (!overflow && !deserializeJson(doc, line))
         dispatch(doc.as<JsonObjectConst>(), true);
       line = "";

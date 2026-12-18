@@ -13,5 +13,14 @@ Route::prefix('api/operations')->middleware('throttle:30,1')->group(function () 
     Route::post('/', [\App\Http\Controllers\OperationController::class, 'store']);
 });
 
-Route::get('/api/calibration', [\App\Http\Controllers\OperationController::class, 'calibration'])->middleware('throttle:30,1,calibration-read:');
-Route::post('/api/calibration', [\App\Http\Controllers\OperationController::class, 'calibrate'])->middleware('throttle:10,1,calibration-write:');
+Route::prefix('api/pets')->middleware('throttle:40,1,pets:')->group(function () {
+    $controller = \App\Http\Controllers\PetsController::class;
+    Route::get('/overview',[$controller,'overview']);
+    Route::get('/history',[$controller,'history']);
+    Route::put('/portions',[$controller,'portions']);
+    Route::get('/',[$controller,'index']);
+    Route::post('/',[$controller,'store']);
+    Route::patch('/{id}',[$controller,'rename'])->whereNumber('id');
+    Route::delete('/{id}/tags/{tag}',[$controller,'unlink'])->whereNumber(['id','tag']);
+    Route::delete('/{id}',[$controller,'remove'])->whereNumber('id');
+});

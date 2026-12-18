@@ -131,10 +131,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
       <template v-if="tab === 'overview'">
       <section class="metric-grid"><article v-for="metric in metrics" :key="metric.field" class="metric-card">
         <div class="metric-label">{{ metric.label }}</div>
-        <template v-if="metric.field === 'gramos' && estimatedGrams !== null">
-          <div class="metric-value">≈ {{ format(estimatedGrams) }}<small>g</small></div>
-          <p>Estimación sin calibrar. Vacía el plato para ponerla a cero.</p>
-        </template>
+        <div v-if="metric.field === 'gramos' && estimatedGrams !== null" class="metric-value">≈ {{ format(estimatedGrams) }}<small>g</small></div>
         <div v-else :class="latest?.sensores?.estados?.[metric.field] === 'ok' ? 'metric-value' : 'sensor-message'">{{ reading(latest,metric.field) }}<small v-if="latest?.sensores?.estados?.[metric.field] === 'ok'">{{ metric.unit }}</small></div>
         <p v-if="detail(latest,metric.field)">{{ detail(latest,metric.field) }}</p>
         <p v-if="metric.field === 'gramos' && latest?.sensores?.estados?.gramos !== 'ok'">

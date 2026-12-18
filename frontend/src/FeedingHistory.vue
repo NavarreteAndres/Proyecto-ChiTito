@@ -1,8 +1,8 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { control, localDate } from './api'
+import { api, localDate } from './api'
 import SensorChart from './SensorChart.vue'
-const props=defineProps({token:String,initialPet:[Number,String]})
+const props=defineProps({initialPet:[Number,String]})
 const period=ref('day'), pet=ref(props.initialPet || '')
 const day=ref(new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Tijuana'}).format(new Date()))
 const data=ref(null),error=ref(''),busy=ref(false)
@@ -30,7 +30,7 @@ async function load(page=1){
  try{
   const q=new URLSearchParams({day:day.value,period:period.value,page})
   if(pet.value) q.set('pet_id',pet.value)
-  data.value=await control('pets/history?'+q,props.token)
+  data.value=await api('pets/history?'+q)
  }catch(e){error.value=e.message}
  finally{busy.value=false}
 }

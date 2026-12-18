@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { control, operationLabel } from './api'
-const props=defineProps({token:String,online:Boolean,status:Object,send:Function,operations:Array,seconds:Number})
+import { api, operationLabel } from './api'
+const props=defineProps({online:Boolean,status:Object,send:Function,operations:Array,seconds:Number})
 const emit=defineEmits(['history','changed'])
 const pets=ref([]), dialog=ref(null), name=ref(''), error=ref(''), busy=ref(false), editing=ref(null)
 const enrollmentId=ref(null), target=ref(null), until=ref(0), clock=ref(Date.now())
@@ -10,9 +10,9 @@ const remaining=computed(()=>Math.max(0,Math.ceil((until.value-clock.value)/1000
 watch(()=>enrollment.value?.state,state=>{
   if(state==='running'){clock.value=Date.now();until.value=clock.value+props.seconds*1000}
 })
-const detected=computed(()=>enrollment.value?.state==='done' && !!enrollment.value.rfid_uid)
+const detected=computed(()=>enrollment.value?.state==='done' && enrollment.value.tag_detected)
 let timer
-async function fetchPets(){pets.value=await control('pets',props.token)}
+async function fetchPets(){pets.value=await api('pets')}
 async function start(pet=null){
   if(busy.value) return
   target.value=pet;name.value='';error.value='';enrollmentId.value=null
@@ -27,13 +27,13 @@ async function save() {
   if(!detected.value || busy.value) return
   busy.value=true;error.value=''
   try {
-    await control('pets',props.token,'POST',{operation_id:enrollmentId.value,...(target.value?{pet_id:target.value.id}:{nombre:name.value})})
+    await api('pets','POST',{operation_id:enrollmentId.value,...(target.value?{pet_id:target.value.id}:{nombre:name.value})})
     dialog.value.close();await fetchPets();emit('changed')
   } catch(e){error.value=e.message}
   finally{busy.value=false}
 }
 async function mutate(path,method,data){
-  try{error.value='';await control(path,props.token,method,data);editing.value=null;await fetchPets();emit('changed')}
+  try{error.value='';await api(path,method,data);editing.value=null;await fetchPets();emit('changed')}
   catch(e){error.value=e.message}
 }
 function rename(pet){editing.value={id:pet.id,nombre:pet.nombre}}
@@ -62,8 +62,8 @@ onBeforeUnmount(()=>clearInterval(timer))
           <label>Nombre <input v-model.trim="editing.nombre" maxlength="80" required></label>
           <button class="secondary">Guardar nombre</button>
         </form>
-        <div v-for="tag in pet.tags" :key="tag.id" class="tag-entry">
-          <code>{{ tag.uid }}</code><button class="secondary" @click="unlink(pet,tag)">Desvincular</button>
+        <div v-for="(tag,index) in pet.tags" :key="tag.id" class="tag-entry">
+          <span>Llavero {{ index + 1 }}</span><button class="secondary" @click="unlink(pet,tag)">Desvincular</button>
         </div>
         <div class="range-picker">
           <button class="secondary" :disabled="!online || !status?.rfid_ready" @click="register(pet)">Añadir llavero</button>

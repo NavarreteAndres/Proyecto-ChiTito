@@ -5,18 +5,17 @@ use App\Http\Requests\TelemetryRange;
 use Illuminate\Support\Facades\Cache;
 class TelemetryController
 {
-    private function current(): Device { return Device::where('identifier',config('chitito.device'))->firstOrFail(); }
     public function device() {
-        $d=$this->current();
+        $d=Device::current();
         return response()->json(['data'=>array_merge($d->toArray(),['connection_state'=>$d->connectionState(),'latest'=>$d->measurements()->orderByDesc('received_at')->orderByDesc('id')->first(),'consumer'=>Cache::get('mqtt_health')])]);
     }
-    public function latest() { return response()->json(['data'=>$this->current()->measurements()->orderByDesc('received_at')->orderByDesc('id')->first()]); }
+    public function latest() { return response()->json(['data'=>Device::current()->measurements()->orderByDesc('received_at')->orderByDesc('id')->first()]); }
     public function history(TelemetryRange $r) {
         [$from,$to]=$r->bounds();
-        return response()->json($this->current()->measurements()->whereBetween('received_at',[$from,$to])->orderByDesc('received_at')->orderByDesc('id')->paginate($r->integer('per_page',25)));
+        return response()->json(Device::current()->measurements()->whereBetween('received_at',[$from,$to])->orderByDesc('received_at')->orderByDesc('id')->paginate($r->integer('per_page',25)));
     }
     public function chart(TelemetryRange $r) {
-        [$from,$to]=$r->bounds();$d=$this->current();$bucket=max(1,(int)ceil($from->diffInSeconds($to)/240));
+        [$from,$to]=$r->bounds();$d=Device::current();$bucket=max(1,(int)ceil($from->diffInSeconds($to)/240));
         // One cache entry per device; moving windows never accumulate cache rows.
         $key='chart:v2:'.$d->id;
         $signature=intdiv($from->timestamp,15).':'.intdiv($to->timestamp,15).':'.$bucket;

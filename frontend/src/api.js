@@ -1,27 +1,15 @@
-export async function api(path) {
-  const r = await fetch('/api/' + path, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(12000) })
-  const data = await r.json().catch(() => ({}))
-  if (!r.ok) {
-    const error = new Error(r.status === 429 ? 'Demasiados intentos. Espera un minuto.' : (Object.values(data.errors || {}).flat()[0] || data.message || 'No se pudo consultar el servidor.'))
-    error.status = r.status
-    throw error
-  }
-  return data
-}
-export async function control(path, token, method = 'GET', body) {
+export async function api(path, method = 'GET', body) {
   const response = await fetch('/api/' + path, {
     method,
-    headers: { Accept: 'application/json', ...(token ? {Authorization:'Bearer '+token} : {}),
-      ...(body === undefined ? {} : {'Content-Type':'application/json'}) },
+    headers: { Accept: 'application/json', ...(body === undefined ? {} : {'Content-Type':'application/json'}) },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(10000)
+    signal: AbortSignal.timeout(12000)
   })
   if (response.status === 204) return null
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
-    const error = new Error(Object.values(data.errors || {}).flat()[0] || data.message || 'La solicitud no pudo completarse.')
-    error.status = response.status
-    throw error
+    throw new Error(response.status === 429 ? 'Demasiados intentos. Espera un minuto.' :
+      (Object.values(data.errors || {}).flat()[0] || data.message || 'La solicitud no pudo completarse.'))
   }
   return data
 }

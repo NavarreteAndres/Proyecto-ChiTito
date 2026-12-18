@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { operationLabel } from './api'
-const props = defineProps({ status:Object, online:Boolean, send:Function, operations:{type:Array,default:()=>[]}, readOnly:Boolean })
+const props = defineProps({ status:Object, online:Boolean, send:Function, operations:{type:Array,default:()=>[]} })
 const fields = {
   weight:[['value','Masa conocida (g)']],
   thresholds:[['value','Banda de cero (g)'],['low','Aviso de alimento bajo (%)']],
@@ -15,10 +15,9 @@ const actions = {weight:'Calibrar báscula',empty:'Registrar tolva vacía',full:
   thresholds:'Ajustar avisos y cero',stability:'Ajustar estabilidad'}
 const action=ref('weight'), values=ref({}), servo=ref({fine_at:0,fine:-1}), error=ref(''), busy=ref(false), lastId=ref(null)
 const result=computed(()=>props.operations.find(op=>op.id===lastId.value))
-const blocked=computed(()=>props.readOnly || !props.online || busy.value || props.status?.modo!=='idle')
+const blocked=computed(()=>!props.online || busy.value || props.status?.modo!=='idle')
 const buttonSetup=computed(()=>typeof props.status?.food_ready==='boolean')
 const gateBlock=computed(()=>{
-  if(props.readOnly) return 'Este navegador aún no puede mover la compuerta.'
   if(!props.online) return 'ESP32 desconectado.'
   if(props.status?.modo!=='idle') return 'Dispensador ocupado.'
   if(!props.status?.habilitado) return buttonSetup.value
@@ -43,7 +42,7 @@ function tare(){
 <template>
   <section class="operator-panel">
     <div class="dispense-grid">
-      <article v-if="!readOnly" class="metric-card controls-card">
+      <article class="metric-card controls-card">
         <h2>Báscula y tolva</h2>
         <button class="primary" :disabled="blocked" @click="tare">Tarar plato</button>
         <form class="controls-card compact-form" @submit.prevent="submit(action,values)">
@@ -66,7 +65,7 @@ function tare(){
           <button class="secondary" :disabled="busy || !!gateBlock" @click="submit('gate_jog',{value:-2})">−2°</button>
           <button class="secondary" :disabled="busy || !!gateBlock" @click="submit('gate_jog',{value:2})">+2°</button>
         </div>
-        <form v-if="!readOnly" class="controls-card compact-form" @submit.prevent="submit('food_servo',servo)">
+        <form class="controls-card compact-form" @submit.prevent="submit('food_servo',servo)">
           <label v-for="[key,label] in fields.food_servo" :key="key">{{ label }}
             <input v-model.number="servo[key]" type="number" step="any" required>
           </label>

@@ -2,7 +2,6 @@
 namespace App\Http\Controllers;
 
 use App\Models\Device;
-use App\Services\OperatorAccess;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
@@ -10,9 +9,9 @@ use Illuminate\Support\Facades\DB;
 
 class PetsController
 {
-    public function overview(Request $request)
+    public function overview()
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         $id=$device->id;
         $identified=DB::table('pet_identifications')->join('pets','pets.id','=','pet_identifications.pet_id')
             ->where('pet_identifications.device_id',$id)->latest('pet_identifications.id')
@@ -26,12 +25,12 @@ class PetsController
         ])->header('Cache-Control','no-store');
     }
 
-    public function index(Request $request)
+    public function index()
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         $pets=DB::table('pets')->where('device_id',$device->id)->whereNull('deleted_at')->orderBy('nombre')
             ->get(['id','nombre']);
-        $tags=DB::table('pet_tags')->whereIn('pet_id',$pets->pluck('id'))->get(['id','pet_id','uid'])->groupBy('pet_id');
+        $tags=DB::table('pet_tags')->whereIn('pet_id',$pets->pluck('id'))->orderBy('id')->get(['id','pet_id'])->groupBy('pet_id');
         foreach ($pets as $pet) $pet->tags=$tags->get($pet->id,collect());
         return response()->json($pets)->header('Cache-Control','no-store');
     }
@@ -43,7 +42,7 @@ class PetsController
 
     public function store(Request $request)
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         $data=$request->validate(['nombre'=>'required_without:pet_id|string|max:80',
             'pet_id'=>'sometimes|integer|min:1','operation_id'=>'required|integer|min:1']);
         try {
@@ -74,15 +73,15 @@ class PetsController
 
     public function rename(Request $request, int $id)
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         $data=$request->validate(['nombre'=>'required|string|max:80']);
         abort_unless($this->pet($device,$id)->update($data+['updated_at'=>now()]),404);
         return response()->noContent();
     }
 
-    public function unlink(Request $request,int $id,int $tag)
+    public function unlink(int $id,int $tag)
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         DB::transaction(function() use($device,$id,$tag){
             Device::where('id',$device->id)->lockForUpdate()->firstOrFail();
             abort_unless($this->pet($device,$id)->lockForUpdate()->first(),404);
@@ -92,9 +91,9 @@ class PetsController
         return response()->noContent();
     }
 
-    public function remove(Request $request,int $id)
+    public function remove(int $id)
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         DB::transaction(function() use($device,$id){
             Device::where('id',$device->id)->lockForUpdate()->firstOrFail();
             abort_unless($this->pet($device,$id)->lockForUpdate()->first(),404);
@@ -115,7 +114,7 @@ class PetsController
 
     public function portions(Request $request)
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         $values=$request->validate(['small'=>'required|integer|between:1,5000',
             'medium'=>'required|integer|gt:small|max:5000','full'=>'required|integer|gt:medium|max:5000']);
         $device->food_portions=array_map('intval',$values);
@@ -125,7 +124,7 @@ class PetsController
 
     public function history(Request $request)
     {
-        $device=OperatorAccess::device($request);
+        $device=Device::current();
         $data=$request->validate(['day'=>'required|date_format:Y-m-d','period'=>'required|in:day,week,month',
             'pet_id'=>'nullable|integer|min:1','page'=>'sometimes|integer|between:1,10000']);
         $zone='America/Tijuana';

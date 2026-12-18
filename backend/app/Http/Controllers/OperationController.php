@@ -2,7 +2,6 @@
 namespace App\Http\Controllers;
 
 use App\Models\Device;
-use App\Services\OperatorAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -10,10 +9,14 @@ use PhpMqtt\Client\{MqttClient, ConnectionSettings};
 
 class OperationController
 {
-    public function index(Request $request)
+    public function index()
     {
-        $device = OperatorAccess::device($request);
-        $rows = DB::table('operations')->where('device_id', $device->id)->latest('id')->limit(20)->get();
+        $rows = DB::table('operations')->where('device_id', Device::current()->id)->latest('id')->limit(20)
+            ->get(['id','type','state','error','amount','created_at','rfid_uid'])->map(function ($row) {
+                $row->tag_detected = (bool)$row->rfid_uid;
+                unset($row->rfid_uid);
+                return $row;
+            });
         return response()->json($rows)->header('Cache-Control', 'no-store');
     }
 
@@ -30,7 +33,7 @@ class OperationController
 
     public function store(Request $request)
     {
-        return $this->dispatchOperation($request,OperatorAccess::device($request));
+        return $this->dispatchOperation($request,Device::current());
     }
 
     private function dispatchOperation(Request $request, Device $device)

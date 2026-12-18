@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { api, control, operationLabel, localDate } from './api'
+import { api, operationLabel, localDate } from './api'
 import Controls from './Controls.vue'
 import PetsView from './PetsView.vue'
 import FeedingHistory from './FeedingHistory.vue'
@@ -18,7 +18,7 @@ const menu = {
   feeding:'Historial de alimentación',settings:'Configuración y calibración',history:'Historial de sensores'
 }
 const portions={small:'Porción pequeña',medium:'Media porción',full:'Porción completa'}
-const authorized=ref(false), privateError=ref(''), summary=ref(null), operations=ref([])
+const operationError=ref(''), summary=ref(null), operations=ref([])
 const selectedPet=ref(null), chosen=ref('small'), portionEdit=ref({}), serving=ref(false), dispenseId=ref(null)
 const servingResult=computed(()=>operations.value.find(row=>row.id===dispenseId.value))
 const online=computed(()=>state.value==='online')
@@ -37,79 +37,35 @@ const gateBlock=computed(()=>{
 const gateReady=computed(()=>!gateBlock.value)
 const pendingOperation=computed(()=>operations.value.some(row=>
   ['sent','running','uncertain'].includes(row.state) && Date.now()-Date.parse(row.created_at.replace(' ','T')+'Z')<45000))
-async function refreshPrivate() {
-  if (!authorized.value) return
+async function refreshControls() {
   try {
-    const [data,ops]=await Promise.all([control('pets/overview'),control('operations')])
-    if (!authorized.value || disposed) return
-    summary.value=data;operations.value=ops
-  } catch (e) {
-    if (e.status===403) clearAccess()
-  }
-}
-const accessKey = 'chitito:private-access'
-async function restoreAccess() {
-  const current = new URL(window.location.href)
-  const fragment = new URLSearchParams(current.hash.slice(1))
-  let credential = fragment.get('acceso')
-  if (credential !== null) {
-    fragment.delete('acceso')
-    current.hash = fragment.toString()
-    window.history.replaceState(null, '', current)
-  } else {
-    try { credential=sessionStorage.getItem(accessKey) } catch {}
-  }
-  try {
-    if (credential) {
-      await control('browser-access',credential,'POST')
-      try { sessionStorage.removeItem(accessKey) } catch {}
-    }
-    const data = await control('pets/overview')
+    const [data,ops]=await Promise.all([api('pets/overview'),api('operations')])
     if (disposed) return
-    authorized.value=true
-    summary.value=data
-    portionEdit.value={...(data.portions || {})}
-    refreshPrivate()
-  } catch {
-    clearAccess()
-    if (credential) privateError.value='No se pudo habilitar este navegador.'
-  }
-}
-function clearAccess(){
-  authorized.value=false
-  summary.value=null
-  operations.value=[]
-  privateError.value=''
-  dispenseId.value=null
-  selectedPet.value=null
-  portionEdit.value={}
-}
-async function lock(){
-  try { await control('browser-access',undefined,'DELETE'); clearAccess() }
-  catch { privateError.value='No se pudo cerrar el acceso. Inténtalo otra vez.' }
+    if (!summary.value) portionEdit.value={...(data.portions || {})}
+    summary.value=data;operations.value=ops
+  } catch {}
 }
 async function send(type,params) {
-  const result=await control('operations',undefined,'POST',{type,params})
-  refreshPrivate().catch(()=>{})
+  const result=await api('operations','POST',{type,params})
+  refreshControls()
   return result
 }
 async function dispense() {
-  if(!authorized.value || !gateReady.value || !summary.value?.portions?.[chosen.value] || serving.value || pendingOperation.value) return
-  serving.value=true;privateError.value=''
+  if(!gateReady.value || !summary.value?.portions?.[chosen.value] || serving.value || pendingOperation.value) return
+  serving.value=true;operationError.value=''
   try{dispenseId.value=(await send('serve_food',{portion:chosen.value})).id}
-  catch(e){privateError.value=e.message}
+  catch(e){operationError.value=e.message}
   finally{serving.value=false}
 }
 async function savePortions(){
-  if (!authorized.value) return
   try{
-    privateError.value=''
-    const values=await control('pets/portions',undefined,'PUT',portionEdit.value)
+    operationError.value=''
+    const values=await api('pets/portions','PUT',portionEdit.value)
     summary.value={...summary.value,portions:values}
-  }catch(e){privateError.value=e.message}
+  }catch(e){operationError.value=e.message}
 }
 function petHistory(id){selectedPet.value=id;tab.value='feeding'}
-function navigate(key){if(key==='feeding')selectedPet.value=null;tab.value=key;privateError.value=''}
+function navigate(key){if(key==='feeding')selectedPet.value=null;tab.value=key;operationError.value=''}
 function reading(row, field) {
   if (!row) return 'Sin información'
   const status=row.sensores?.estados?.[field]
@@ -155,12 +111,11 @@ async function refresh() {
     const r = await api('device')
     if (disposed) return
     device.value = r.data; apiError.value = ''
-    if (authorized.value) refreshPrivate()
     if (++tick % 5 === 0 && !queryBusy.value) await loadRange(history.value.current_page)
   } catch (e) { apiError.value = 'Sin conexión con la API. Se conservan las últimas lecturas.' }
 }
-async function loop() { await refresh(); if (!disposed) timer = setTimeout(loop, 3000) }
-onMounted(() => { loop(); loadRange(); restoreAccess() })
+async function loop() { await Promise.all([refresh(), refreshControls()]); if (!disposed) timer = setTimeout(loop, 3000) }
+onMounted(() => { loop(); loadRange() })
 onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
 </script>
 <template>
@@ -182,43 +137,33 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
       </article></section>
       <section class="dispense-grid" aria-label="Actividad de las mascotas">
         <article class="metric-card controls-card"><h3>Última mascota identificada</h3>
-          <p>{{ authorized ? summary?.identified?.nombre || 'Sin identificaciones' : 'Disponible con acceso de operador' }}</p>
+          <p>{{ summary ? summary.identified?.nombre || 'Sin identificaciones' : 'Sin información' }}</p>
           <p v-if="summary?.identified">{{ localDate(summary.identified.identified_at) }}</p>
         </article>
         <article class="metric-card controls-card"><h3>Último consumo estimado</h3>
           <p v-if="summary?.latest">{{ summary.latest.pet_name || 'Sin atribución' }} · {{ format(summary.latest.consumed_grams) }} g</p>
-          <p v-else>{{ authorized ? 'Sin registros' : 'Disponible con acceso de operador' }}</p>
+          <p v-else>{{ summary ? 'Sin registros' : 'Sin información' }}</p>
         </article>
       </section>
       <div class="range-picker overview-actions">
         <button class="primary" @click="navigate('dispense')">Servir croquetas</button>
-        <button v-if="!authorized || summary?.pets===0" class="secondary" @click="navigate('pets')">Registrar la primera mascota</button>
+        <button v-if="summary?.pets===0" class="secondary" @click="navigate('pets')">Registrar la primera mascota</button>
       </div>
       </template>
       <section v-if="!['overview','history'].includes(tab)" class="operator-panel">
-          <p v-if="authorized"><button class="secondary" @click="lock">Cerrar acceso en este navegador</button></p>
-          <p v-else class="notice">Navegador sin permiso de control.</p>
-          <PetsView v-if="tab==='pets' && authorized" :online="online" :status="latest?.sensores"
+          <PetsView v-if="tab==='pets'" :online="online" :status="latest?.sensores"
             :send="send" :operations="operations" :seconds="summary?.rfid_seconds || 30"
-            @history="petHistory" @changed="refreshPrivate()" />
-          <article v-if="tab==='pets' && !authorized" class="metric-card controls-card">
-            <h2>Mascotas registradas</h2>
-            <button class="primary" disabled>Registrar mascota</button>
-          </article>
-          <FeedingHistory v-if="tab==='feeding' && authorized" :initial-pet="selectedPet" />
-          <article v-if="tab==='feeding' && !authorized" class="metric-card controls-card">
-            <h2>Registros por mascota</h2>
-            <button class="secondary" disabled>Consultar historial</button>
-          </article>
+            @history="petHistory" @changed="refreshControls()" />
+          <FeedingHistory v-if="tab==='feeding'" :initial-pet="selectedPet" />
           <Controls v-if="tab==='settings'" :online="online" :status="latest?.sensores" :send="send"
-            :operations="operations" :read-only="!authorized" />
+            :operations="operations" />
           <article v-if="tab==='settings'" class="metric-card controls-card">
             <h2>Tamaños de porción</h2>
             <form class="custom-range" @submit.prevent="savePortions">
               <label v-for="(text,key) in portions" :key="key">{{ text }} (g)
-                <input v-model.number="portionEdit[key]" type="number" min="1" max="5000" required :disabled="!authorized">
+                <input v-model.number="portionEdit[key]" type="number" min="1" max="5000" required>
               </label>
-              <button class="primary" :disabled="!authorized">Guardar porciones</button>
+              <button class="primary">Guardar porciones</button>
             </form>
           </article>
           <article v-if="tab==='dispense'" class="metric-card controls-card">
@@ -231,11 +176,11 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); generation++ })
               </label>
             </fieldset>
             <p v-if="gateBlock">{{ gateBlock }}</p>
-            <button class="primary" :disabled="!authorized || !gateReady || !summary?.portions?.[chosen] || serving || pendingOperation" @click="dispense">Servir croquetas</button>
+            <button class="primary" :disabled="!gateReady || !summary?.portions?.[chosen] || serving || pendingOperation" @click="dispense">Servir croquetas</button>
             <progress v-if="latest?.sensores?.modo==='food'" :value="latest.sensores.progreso" max="100" aria-label="Dispensado"></progress>
             <p v-if="dispenseId" role="status">{{ servingResult ? operationLabel(servingResult) : 'Esperando confirmación' }}<template v-if="servingResult?.amount!=null"> · {{ format(servingResult.amount) }} g servidos</template></p>
           </article>
-        <p v-if="privateError" class="notice warning" role="alert">{{ privateError }}</p>
+        <p v-if="operationError" class="notice warning" role="alert">{{ operationError }}</p>
       </section>
       <section v-if="['overview','history'].includes(tab)" class="data-section"><div class="section-heading"><div><h2>{{ tab === 'overview' ? 'La evolución de tus lecturas' : 'Mediciones almacenadas' }}</h2><p>{{ tab === 'overview' ? 'Promedios por intervalo · hora de Tijuana' : 'Lecturas originales · hora de Tijuana' }}</p></div><div class="range-picker"><label class="sr-only" for="range">Rango de fechas</label><select id="range" v-model="range" @change="range !== 'custom' && loadRange()"><option value="1">Última hora</option><option value="24">Últimas 24 horas</option><option value="168">Últimos 7 días</option><option value="custom">Rango personalizado</option></select><button class="secondary" @click="loadRange()" :disabled="queryBusy">{{ queryBusy ? 'Consultando…' : 'Actualizar' }}</button></div></div>
       <form v-if="range === 'custom'" class="custom-range" @submit.prevent="loadRange()"><label>Desde<input v-model="customFrom" type="datetime-local" required></label><label>Hasta<input v-model="customTo" type="datetime-local" required></label><button class="primary" :disabled="queryBusy">Aplicar rango</button><small>Se utiliza la zona horaria de este navegador.</small></form>

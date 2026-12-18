@@ -42,6 +42,7 @@ class OperationController
             'tare'=>[], 'empty'=>[], 'full'=>[],
             'rfid_enroll'=>[],
             'gate_jog'=>['value'=>'required|integer|between:-5,5|not_in:0'],
+            'gate_position'=>['value'=>'required|integer|in:30,90,150'],
             'stability'=>['value'=>'required|integer|between:1,100000'],
             'weight'=>['value'=>'required|numeric|between:1,5000'],
             'thresholds'=>['value'=>'required|numeric|between:0,100','low'=>'required|numeric|between:1,99'],
@@ -85,7 +86,9 @@ class OperationController
                 $params['value']=$amount;
                 $payload=['value'=>$amount];
             }
-            if ($type==='gate_jog') {
+            if ($type==='gate_jog' || $type==='gate_position') {
+                if ($type==='gate_position')
+                    abort_unless(($sensors['gate_position_supported']??false)===true,409,'Actualiza el firmware para usar las posiciones de prueba.');
                 abort_unless(($sensors['habilitado']??false) && isset($sensors['gate_angle']),409,
                     'Activa la prueba local e indica un ángulo inicial antes de mover la compuerta.');
                 abort_if(!empty($locked->feeding_state['visit']),409,'Hay una visita al plato en curso.');

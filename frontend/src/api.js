@@ -20,7 +20,7 @@ export const operationStates = {
 const reasons = {
   invalid_or_unstable:'La lectura no está estable o la referencia es inválida.',
   invalid_servo:'Revisa los límites del servo y deshabilita el actuador.',
-  gate_jog_interlock:'Falta habilitar la prueba local o el paso supera el límite.',
+  gate_jog_interlock:'Habilita el ajuste local y verifica el ángulo solicitado.',
   actuator_not_ready:'Actuador deshabilitado o sin calibrar.',
   rfid_timeout:'No se recibió un llavero a tiempo.',
   multiple_tags:'Acerca un solo llavero.',

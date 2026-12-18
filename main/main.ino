@@ -21,6 +21,7 @@ constexpr char statusTopic[] = "chitito/device01/status";
 constexpr char commandTopic[] = "chitito/device01/command";
 constexpr char resultTopic[] = "chitito/device01/result";
 constexpr int GATE_SETUP_BUTTON = 0;
+constexpr int GATE_CENTER_ANGLE = 90;
 constexpr uint32_t GATE_SETUP_HOLD_MS = 3000, GATE_SETUP_WINDOW_MS = 5 * 60 * 1000;
 std::atomic<uint32_t> session{0};
 struct Packet {
@@ -159,7 +160,7 @@ void pollGateSetupButton(uint32_t now) {
   servingStopped = true;
   armed = armedWithButton = true;
   gateSetupDeadline = now + GATE_SETUP_WINDOW_MS;
-  jogPosition = 90;
+  jogPosition = GATE_CENTER_ANGLE;
 }
 
 void releaseServo() {
@@ -358,18 +359,22 @@ void dispatch(JsonObjectConst order, bool local) {
     jogPosition = int(value);
     return;
   }
-  if (type == "gate_jog") {
+  const bool absoluteGatePosition = type == "gate_position";
+  if (type == "gate_jog" || absoluteGatePosition) {
+    const float position = absoluteGatePosition ? value : jogPosition + value;
+    const bool allowed = absoluteGatePosition ? (value == 30 || value == GATE_CENTER_ANGLE || value == 150)
+                                              : (abs(value) <= 5 && value != 0);
     if (local || !armed || jogPosition < 0 || !p["value"].is<int>() ||
-        !between(jogPosition + value, 0, 180) || abs(value) > 5 || value == 0) {
+        !allowed || !between(position, 0, 180)) {
       reply(id, "rejected", "gate_jog_interlock");
       return;
     }
-    if (!angle(FOOD, jogPosition + int(value))) {
+    if (!angle(FOOD, int(position))) {
       leaveGateSetup();
       reply(id, "failed", "servo_output");
       return;
     }
-    jogPosition += int(value);
+    jogPosition = int(position);
     motionEpoch++;
     commandId = id;
     deadline = millis() + 500;
@@ -506,6 +511,7 @@ void snapshot() {
   }
   doc["servo_calibrated"] = validFood(cfg.food);
   doc["food_ready"] = readyToServe();
+  doc["gate_position_supported"] = true;
   doc["gate_angle"] = nullptr;
   if (jogPosition >= 0)
     doc["gate_angle"] = jogPosition;

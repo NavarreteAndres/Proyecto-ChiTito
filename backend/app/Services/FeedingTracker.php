@@ -11,15 +11,18 @@ class FeedingTracker
     {
         ['at'=>$at,'session'=>$session,'sequence'=>$sequence,'epoch'=>$epoch,'weight'=>$weight,
             'identity'=>$identity,'pet'=>$pet,'idle'=>$idle] = $sample;
+        $weightReference=$sample['weight_reference']??null;
         if (($s['session']??null)===$session && $sequence<=($s['sequence']??0)) {
             return [$s,null,null];
         }
         if (($s['session']??null)!==$session || ($s['epoch']??null)!==$epoch || !$idle
+            || ($s['weight_reference']??null)!==$weightReference
             || $at-($s['at']??0)>8) {
             $s=[];
         }
         $s['session']=$session; $s['epoch']=$epoch;
         $s['sequence']=$sequence; $s['at']=$at;
+        if ($weightReference!==null) $s['weight_reference']=$weightReference;
         if (!$idle) return [$s,null,null];
 
         $identified = null;
@@ -57,9 +60,9 @@ class FeedingTracker
                 $visit=null;
                 $baseline=$weight;
             }
-            if (!$visit && $identity!=='none') {
+            if (!$visit && $identity!=='none' && ($weightReference===null || $identity==='known')) {
                 $visit=$this->start($at,$identity,$pet,$weight);
-            } elseif (!$visit && $baseline!==null && $baseline-$weight >= $minimum) {
+            } elseif (!$visit && $weightReference===null && $baseline!==null && $baseline-$weight >= $minimum) {
                 $entry ??= $this->finish([
                     'start_at'=>$at,'end_at'=>$at,'start'=>$baseline,'end'=>$weight,
                     'pet'=>null,'status'=>'unidentified'

@@ -8,6 +8,8 @@ Route::middleware('throttle:api')->prefix('api')->group(function () {
     Route::get('/telemetry/history',[TelemetryController::class,'history']);
     Route::get('/telemetry/chart',[TelemetryController::class,'chart']);
 });
+Route::post('/api/telemetry/weight-zero',[TelemetryController::class,'zeroEstimatedWeight'])
+    ->middleware([VerifyControlOrigin::class,'throttle:10,1,weight-zero:']);
 
 Route::prefix('api/operations')->group(function () {
     Route::get('/', [\App\Http\Controllers\OperationController::class, 'index'])->middleware('throttle:120,1,operations-read:');

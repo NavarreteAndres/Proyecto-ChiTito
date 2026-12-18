@@ -36,7 +36,8 @@ class TelemetryIngestor
         }
         DB::transaction(function() use($values,$data){
             $d=Device::where('identifier',config('chitito.device'))->lockForUpdate()->firstOrFail();
-            if (($data['version']??null)===4 && !$this->feed($d,$data)) return;
+            $values['gramos_estimados']=$d->estimateFoodGrams($values['peso_raw'],$values['sensores']['estados']['gramos']??null);
+            if (($data['version']??null)===4 && !$this->feed($d,$data,$values['gramos_estimados'])) return;
             $d->measurements()->create($values+['received_at'=>now()]);
             $estado = ['last_seen_at'=>now(),'broker_status'=>'online'];
             if (isset($values['sensores']['mascota'])) {
@@ -152,7 +153,7 @@ class TelemetryIngestor
             'rfid_ready','rfid_busy','servo_calibrated','gate_angle','food_ready','gate_position_supported','timed_food_ready']))];
     }
 
-    private function feed(Device $device, array $data): bool
+    private function feed(Device $device, array $data, ?float $estimatedGrams): bool
     {
         $previous=$device->feeding_state??[];
         if (($previous['session']??null)===$data['session'] &&
@@ -172,9 +173,13 @@ class TelemetryIngestor
             default => 'none',
         };
         $at=now();
+        $weightReference=($data['estados']['gramos']??null)==='pending' ? $device->estimated_tare_raw : null;
+        $weight=$weightReference!==null
+            ? $estimatedGrams
+            : ($data['estable'] && isset($data['gramos']) ? (float)$data['gramos'] : null);
         [$state,$entry,$identified]=app(FeedingTracker::class)->advance($previous,[
             'at'=>$at->timestamp, 'session'=>$data['session'], 'sequence'=>$data['sequence'],
-            'epoch'=>$data['motion_epoch'], 'weight'=>$data['estable'] && isset($data['gramos'])?(float)$data['gramos']:null,
+            'epoch'=>$data['motion_epoch'], 'weight'=>$weight, 'weight_reference'=>$weightReference,
             'identity'=>$identity, 'pet'=>$pet===null?null:(int)$pet,
             'idle'=>$data['modo']==='idle' && !$data['rfid_busy'] && $data['session']>0,
         ],max(5,min(90,config('chitito.feeding_grace_seconds'))),
@@ -183,6 +188,7 @@ class TelemetryIngestor
             'device_id'=>$device->id,'pet_id'=>$identified,'identified_at'=>$at]);
         if ($entry) {
             $entry['pet_name']=$entry['pet_id'] ? DB::table('pets')->where('id',$entry['pet_id'])->value('nombre') : null;
+            $entry['weight_estimated']=$weightReference!==null;
             DB::table('feeding_sessions')->insert(['device_id'=>$device->id]+$entry);
         }
         $device->feeding_state=$state;

@@ -23,7 +23,8 @@ const comparison=computed(()=>{
   return Array.from(totals.values())
 })
 const maximum=computed(()=>Math.max(1,...comparison.value.map(row=>row.grams)))
-const grams=value=>Number(value).toLocaleString('es-MX',{maximumFractionDigits:2})
+const grams=value=>Number(value).toLocaleString('es-MX',{minimumFractionDigits:1,maximumFractionDigits:1})
+const visitGrams=(value,row)=>`${Number(row.weight_estimated)===1 ? '≈ ' : ''}${grams(value)} g`
 async function load(page=1){
  if(busy.value)return
  busy.value=true;error.value=''
@@ -70,7 +71,7 @@ onMounted(()=>load())
           <thead><tr><th>Mascota</th><th>Inicio</th><th>Fin</th><th>Inicial</th><th>Final</th><th>Consumido estimado</th><th>Duración</th><th>Identificación</th></tr></thead>
           <tbody><tr v-for="row in data.records.data" :key="row.id">
             <td>{{ row.pet_name || '—' }}</td><td>{{ localDate(row.started_at) }}</td><td>{{ localDate(row.ended_at) }}</td>
-            <td>{{ grams(row.initial_grams) }} g</td><td>{{ grams(row.final_grams) }} g</td><td>{{ grams(row.consumed_grams) }} g</td>
+            <td>{{ visitGrams(row.initial_grams,row) }}</td><td>{{ visitGrams(row.final_grams,row) }}</td><td>{{ visitGrams(row.consumed_grams,row) }}</td>
             <td>{{ row.duration_seconds }} s</td><td>{{ identification[row.identification] }}</td>
           </tr></tbody>
         </table></div>
